@@ -205,20 +205,21 @@ border_color_inactive = #3f4451
 wallpaper = assets/wallpaper.png
 background_color = #1c1f26
 
-# Animation durations in ms (0 to disable)
-fade_duration_ms = 200
+# Animations (durations in ms; 0 to disable)
+fade_duration_ms = 90
 zoom_animation = on
-zoom_duration_ms = 280
-zoom_ratio = 0.85
+zoom_duration_ms = 340
+zoom_ratio = 0.72
 
-# Monitor refresh rate on real hardware: "max" or target Hz (e.g. 165, 120, 60)
+# Monitor refresh rate on bare metal: "max" or target Hz (e.g. 165, 120, 60)
 refresh_rate = max
 adaptive_sync = off
 
 # Autostart programs on startup (supports "exec = ..." or "exec-once = ...")
-exec = waybar
-exec = dunst
-# exec = kitty
+exec = kitty
+# exec = waybar
+# exec = dunst
+# exec = wl-paste --watch cliphist store
 ```
 
 ---
