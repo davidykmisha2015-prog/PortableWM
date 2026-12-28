@@ -1,0 +1,14 @@
+# Zig build artifacts
+.zig-cache/
+zig-out/
+bin/portablewm
+
+# Runtime state & logs
+state/portablewm.log
+state/data/
+state/cache/
+
+# Editor / backup files
+*.bak
+*~
+.DS_Store

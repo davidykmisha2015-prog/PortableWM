@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=PortableWM
+Comment=Portable Wayland tiling compositor (Zig + wlroots + scenefx)
+Exec=/path/to/PortableWM/run.sh
+Type=Application
+DesktopNames=PortableWM
+Keywords=tiling;wayland;compositor;portable;
