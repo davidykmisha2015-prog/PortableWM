@@ -24,6 +24,7 @@ PortableWM is built around three simple ideas:
 - **Tiling & Window Management:**
   - `dwindle` (default) — aspect-ratio BSP spiral tiling
   - `i3` — binary split tree with manual horizontal/vertical splits (`Mod+H`, `Mod+S`) and split flipping (`Mod+E`)
+  - 9 independent workspaces (`Mod+1..9` to switch, `Mod+Shift+1..9` to move windows)
   - Live layout switching (`Mod+L`), floating windows (`Mod+V`, `Mod+LMB` drag, `Mod+RMB` resize), and fullscreen (`Mod+F`)
 - **Visuals & Animations (`scenefx 0.5`):**
   - GPU anti-aliased rounded window corners and hollow rounded borders (transparent terminals stay clean)
@@ -170,6 +171,8 @@ Default `Mod` is **`Super`** (or **`Alt`** when started with `PORTABLEWM_MOD=alt
 | `Mod + Space` | Open launcher (`wofi --show drun`) |
 | `Mod + Q` | Close focused window |
 | `Mod + J` / `Mod + K` / `Mod + Tab` | Cycle window focus |
+| `Mod + 1..9` | Switch to workspace 1–9 |
+| `Mod + Shift + 1..9` | Move focused window to workspace 1–9 |
 | `Mod + V` | Toggle floating mode |
 | `Mod + Left Drag` | Move floating window |
 | `Mod + Right Drag` | Resize floating window |
@@ -218,6 +221,5 @@ adaptive_sync = off
 ## Roadmap
 
 - Configurable `terminal` / `launcher` / custom keybinds in `portablewm.conf`
-- Workspaces (`Mod+1..9` and `Mod+Shift+1..9`)
 - Optional `wlr_xwayland` support for legacy X11 applications (e.g. Steam)
 - Optional self-contained `lib/` bundling for cross-distro USB portability

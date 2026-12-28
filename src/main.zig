@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c");
 
 const allocator = std.heap.c_allocator;
+const num_workspaces: usize = 9;
 
 const LayoutMode = enum { dwindle, i3 };
 const SplitDir = enum { horizontal, vertical };
@@ -52,10 +53,11 @@ fn configureHollowBorder(rect: *c.wlr_scene_rect, x: i32, y: i32, total_w: i32, 
         c.wlr_scene_node_set_enabled(&rect.node, false);
         return;
     }
-    const r = @max(0, inner_radius);
-    const outer_r: c_int = if (r > 0) r + clamped_bw else 0;
     const cw = @max(0, total_w - 2 * clamped_bw);
     const ch = @max(0, total_h - 2 * clamped_bw);
+    const max_r = @divTrunc(@min(cw, ch), 2);
+    const r = std.math.clamp(inner_radius, 0, max_r);
+    const outer_r: c_int = if (r > 0) r + clamped_bw else 0;
 
     c.wlr_scene_node_set_enabled(&rect.node, true);
     c.wlr_scene_node_set_position(&rect.node, x, y);
@@ -314,9 +316,57 @@ fn setBufferOpacityCb(scene_buf: [*c]c.wlr_scene_buffer, _: c_int, _: c_int, use
     c.wlr_scene_buffer_set_opacity(scene_buf, opacity_ptr.*);
 }
 
-fn setBufferCornerRadiusCb(scene_buf: [*c]c.wlr_scene_buffer, _: c_int, _: c_int, user_data: ?*anyopaque) callconv(.c) void {
-    const radius_ptr: *const c_int = @ptrCast(@alignCast(user_data.?));
-    c.wlr_scene_buffer_set_corner_radius(scene_buf, radius_ptr.*);
+const CornerCtx = struct {
+    win_x: i32,
+    win_y: i32,
+    win_w: i32,
+    win_h: i32,
+    radius: i32,
+};
+
+fn setBufferCornerRadiusCb(scene_buf: [*c]c.wlr_scene_buffer, sx: c_int, sy: c_int, user_data: ?*anyopaque) callconv(.c) void {
+    const ctx: *const CornerCtx = @ptrCast(@alignCast(user_data.?));
+    if (ctx.radius <= 0 or ctx.win_w <= 0 or ctx.win_h <= 0) {
+        c.wlr_scene_buffer_set_corner_radii(scene_buf, cornerRadiiAll(0));
+        return;
+    }
+
+    var buf_w: i32 = scene_buf.*.dst_width;
+    var buf_h: i32 = scene_buf.*.dst_height;
+    if (buf_w <= 0 or buf_h <= 0) {
+        if (c.wlr_scene_surface_try_from_buffer(scene_buf)) |surf| {
+            buf_w = surf.*.surface.*.current.width;
+            buf_h = surf.*.surface.*.current.height;
+        } else if (scene_buf.*.buffer != null) {
+            buf_w = scene_buf.*.buffer.*.width;
+            buf_h = scene_buf.*.buffer.*.height;
+        }
+    }
+    if (buf_w <= 0 or buf_h <= 0) {
+        c.wlr_scene_buffer_set_corner_radii(scene_buf, cornerRadiiAll(0));
+        return;
+    }
+
+    const max_r = @divTrunc(@min(buf_w, buf_h), 2);
+    const r_i32 = @min(ctx.radius, max_r);
+    if (r_i32 <= 0) {
+        c.wlr_scene_buffer_set_corner_radii(scene_buf, cornerRadiiAll(0));
+        return;
+    }
+    const r: u16 = @intCast(std.math.clamp(r_i32, 0, 65535));
+
+    const tol: i32 = 2;
+    const touches_left = sx <= ctx.win_x + tol;
+    const touches_top = sy <= ctx.win_y + tol;
+    const touches_right = sx + buf_w >= ctx.win_x + ctx.win_w - tol;
+    const touches_bottom = sy + buf_h >= ctx.win_y + ctx.win_h - tol;
+
+    c.wlr_scene_buffer_set_corner_radii(scene_buf, .{
+        .top_left = if (touches_top and touches_left) r else 0,
+        .top_right = if (touches_top and touches_right) r else 0,
+        .bottom_right = if (touches_bottom and touches_right) r else 0,
+        .bottom_left = if (touches_bottom and touches_left) r else 0,
+    });
 }
 
 const ScaleCtx = struct {
@@ -552,6 +602,7 @@ const Server = struct {
     layer_tiled: *c.wlr_scene_tree,
     layer_floating: *c.wlr_scene_tree,
     layer_top: *c.wlr_scene_tree,
+    layer_fullscreen: *c.wlr_scene_tree,
     layer_fade: *c.wlr_scene_tree,
     layer_overlay: *c.wlr_scene_tree,
     layer_lock: *c.wlr_scene_tree,
@@ -568,7 +619,9 @@ const Server = struct {
 
     config: Config,
     layout_mode: LayoutMode = .dwindle,
-    i3_root: ?*SplitNode = null,
+    active_ws: usize = 0,
+    ws_focused: [num_workspaces]?*Toplevel = @splat(null),
+    i3_roots: [num_workspaces]?*SplitNode = @splat(null),
     i3_next_split: ?SplitDir = null,
     usable_area: c.wlr_box = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
     outputs: std.ArrayList(*Output) = .empty,
@@ -833,22 +886,26 @@ const Server = struct {
         }
     }
 
-    fn i3Insert(self: *Server, new_t: *Toplevel) void {
-        if (i3FindLeaf(self.i3_root, new_t) != null) return;
+    fn i3Insert(self: *Server, ws: usize, new_t: *Toplevel) void {
+        if (i3FindLeaf(self.i3_roots[ws], new_t) != null) return;
 
         const new_leaf = allocator.create(SplitNode) catch @panic("OOM");
         new_leaf.* = .{ .parent = null, .kind = .{ .leaf = new_t } };
 
-        if (self.i3_root == null) {
-            self.i3_root = new_leaf;
+        if (self.i3_roots[ws] == null) {
+            self.i3_roots[ws] = new_leaf;
             return;
         }
 
         const anchor = blk: {
-            if (self.focused) |f| {
-                if (i3FindLeaf(self.i3_root, f)) |leaf| break :blk leaf;
+            if (ws == self.active_ws) {
+                if (self.focused) |f| {
+                    if (i3FindLeaf(self.i3_roots[ws], f)) |leaf| break :blk leaf;
+                }
+            } else if (self.ws_focused[ws]) |wf| {
+                if (i3FindLeaf(self.i3_roots[ws], wf)) |leaf| break :blk leaf;
             }
-            break :blk i3RightmostLeaf(self.i3_root).?;
+            break :blk i3RightmostLeaf(self.i3_roots[ws]).?;
         };
 
         const anchor_t = anchor.kind.leaf;
@@ -878,15 +935,15 @@ const Server = struct {
                 p.kind.split.second = split_node;
             }
         } else {
-            self.i3_root = split_node;
+            self.i3_roots[ws] = split_node;
         }
     }
 
-    fn i3Remove(self: *Server, target: *Toplevel) void {
-        const leaf = i3FindLeaf(self.i3_root, target) orelse return;
+    fn i3Remove(self: *Server, ws: usize, target: *Toplevel) void {
+        const leaf = i3FindLeaf(self.i3_roots[ws], target) orelse return;
         const p = leaf.parent orelse {
             allocator.destroy(leaf);
-            self.i3_root = null;
+            self.i3_roots[ws] = null;
             return;
         };
 
@@ -901,7 +958,7 @@ const Server = struct {
                 gp.kind.split.second = sibling;
             }
         } else {
-            self.i3_root = sibling;
+            self.i3_roots[ws] = sibling;
         }
 
         allocator.destroy(leaf);
@@ -934,10 +991,70 @@ const Server = struct {
     fn i3ToggleSplit(self: *Server) void {
         if (self.layout_mode != .i3) return;
         const f = self.focused orelse return;
-        const leaf = i3FindLeaf(self.i3_root, f) orelse return;
+        const leaf = i3FindLeaf(self.i3_roots[self.active_ws], f) orelse return;
         const p = leaf.parent orelse return;
         p.kind.split.dir = if (p.kind.split.dir == .horizontal) .vertical else .horizontal;
         self.arrangeTiling();
+    }
+
+    fn lastToplevelOnWorkspace(self: *Server, ws: usize) ?*Toplevel {
+        var i: usize = self.toplevels.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.toplevels.items[i].workspace == ws) {
+                return self.toplevels.items[i];
+            }
+        }
+        return null;
+    }
+
+    fn switchWorkspace(self: *Server, ws: usize) void {
+        if (ws >= num_workspaces or ws == self.active_ws) return;
+        self.grab = .{};
+        self.ws_focused[self.active_ws] = self.focused;
+        self.active_ws = ws;
+
+        for (self.toplevels.items) |t| {
+            const visible = (t.workspace == self.active_ws);
+            c.wlr_scene_node_set_enabled(&t.container.node, visible);
+            if (!visible) {
+                t.geom_anim_active = false;
+            }
+        }
+
+        const target_focus = blk: {
+            if (self.ws_focused[ws]) |wf| {
+                if (wf.mapped and wf.workspace == ws) break :blk wf;
+            }
+            break :blk self.lastToplevelOnWorkspace(ws);
+        };
+        self.focusToplevel(target_focus);
+        self.arrangeTiling();
+        std.log.info("Switched to workspace {d}", .{ws + 1});
+    }
+
+    fn moveFocusedToWorkspace(self: *Server, target_ws: usize) void {
+        if (target_ws >= num_workspaces) return;
+        const t = self.focused orelse return;
+        if (t.workspace == target_ws) return;
+
+        if (self.grab.toplevel == t) self.grab = .{};
+
+        const old_ws = t.workspace;
+        self.i3Remove(old_ws, t);
+        t.workspace = target_ws;
+        if (!t.floating) {
+            self.i3Insert(target_ws, t);
+        }
+
+        t.geom_anim_active = false;
+        c.wlr_scene_node_set_enabled(&t.container.node, false);
+        self.ws_focused[target_ws] = t;
+
+        if (self.ws_focused[old_ws] == t) self.ws_focused[old_ws] = null;
+        self.focusToplevel(self.lastToplevelOnWorkspace(old_ws));
+        self.arrangeTiling();
+        std.log.info("Moved window to workspace {d}", .{target_ws + 1});
     }
 
     fn toggleLayout(self: *Server) void {
@@ -948,10 +1065,10 @@ const Server = struct {
     }
 
     fn arrangeDwindle(self: *Server, box: c.wlr_box, gap: i32, bw: i32) void {
-        // Count tiled (non-floating, non-fullscreen) windows
+        // Count tiled (non-floating, non-fullscreen) windows on active workspace
         var tiled_count: usize = 0;
         for (self.toplevels.items) |t| {
-            if (!t.floating and !t.fullscreen) tiled_count += 1;
+            if (t.workspace == self.active_ws and !t.floating and !t.fullscreen) tiled_count += 1;
         }
         if (tiled_count == 0) return;
 
@@ -962,7 +1079,7 @@ const Server = struct {
 
         var idx: usize = 0;
         for (self.toplevels.items) |t| {
-            if (t.floating or t.fullscreen) continue;
+            if (t.workspace != self.active_ws or t.floating or t.fullscreen) continue;
             if (idx == tiled_count - 1) {
                 t.setGeometry(rx, ry, rw, rh, bw);
                 break;
@@ -1001,11 +1118,11 @@ const Server = struct {
         const gap = self.config.gap;
         const bw = self.config.border_width;
 
-        // Lay out tiled windows using active layout (dwindle or i3)
+        // Lay out tiled windows on active workspace using active layout (dwindle or i3)
         switch (self.layout_mode) {
             .dwindle => self.arrangeDwindle(box, gap, bw),
             .i3 => {
-                if (self.i3_root) |root| {
+                if (self.i3_roots[self.active_ws]) |root| {
                     const ix = box.x + gap;
                     const iy = box.y + gap;
                     const iw = @max(1, box.width - 2 * gap);
@@ -1015,8 +1132,9 @@ const Server = struct {
             },
         }
 
-        // Apply fullscreen & floating geometries on top
+        // Apply fullscreen & floating geometries on active workspace
         for (self.toplevels.items) |t| {
+            if (t.workspace != self.active_ws) continue;
             if (t.fullscreen) {
                 t.setGeometry(full_box.x, full_box.y, full_box.width, full_box.height, 0);
             } else if (t.floating) {
@@ -1027,27 +1145,57 @@ const Server = struct {
         }
     }
 
-    fn toggleFullscreen(self: *Server) void {
-        const t = self.focused orelse return;
-        t.fullscreen = !t.fullscreen;
-        if (t.xdg_toplevel.base.*.initialized) {
-            _ = c.wlr_xdg_toplevel_set_fullscreen(t.xdg_toplevel, t.fullscreen);
+    fn setFullscreen(self: *Server, t: *Toplevel, want_fs: bool) void {
+        if (t.fullscreen == want_fs) {
+            if (t.xdg_toplevel.base.*.initialized) {
+                _ = c.wlr_xdg_surface_schedule_configure(t.xdg_toplevel.base);
+            }
+            return;
         }
-        if (t.fullscreen) {
-            c.wlr_scene_node_reparent(&t.container.node, self.layer_overlay);
+
+        if (self.grab.toplevel == t) self.grab = .{};
+        t.fullscreen = want_fs;
+        t.geom_anim_active = false;
+
+        if (t.xdg_toplevel.base.*.initialized) {
+            _ = c.wlr_xdg_toplevel_set_fullscreen(t.xdg_toplevel, want_fs);
+            if (want_fs) {
+                _ = c.wlr_xdg_toplevel_set_tiled(t.xdg_toplevel, c.WLR_EDGE_NONE);
+            } else if (!t.floating) {
+                const all_edges: u32 = c.WLR_EDGE_TOP | c.WLR_EDGE_BOTTOM | c.WLR_EDGE_LEFT | c.WLR_EDGE_RIGHT;
+                _ = c.wlr_xdg_toplevel_set_tiled(t.xdg_toplevel, all_edges);
+            }
+        }
+
+        if (want_fs) {
+            c.wlr_scene_node_reparent(&t.container.node, self.layer_fullscreen);
             c.wlr_scene_node_raise_to_top(&t.container.node);
         } else {
             c.wlr_scene_node_reparent(&t.container.node, if (t.floating) self.layer_floating else self.layer_tiled);
         }
-        self.arrangeTiling();
+
+        if (t.mapped) {
+            c.wlr_scene_node_set_enabled(&t.container.node, t.workspace == self.active_ws);
+            self.arrangeTiling();
+            t.applyCornerRadius();
+            self.scheduleAllOutputs();
+        }
+    }
+
+    fn toggleFullscreen(self: *Server) void {
+        const t = self.focused orelse return;
+        self.setFullscreen(t, !t.fullscreen);
     }
 
     fn toggleFloating(self: *Server) void {
         const t = self.focused orelse return;
+        if (t.fullscreen) {
+            self.setFullscreen(t, false);
+        }
         const bw = self.config.border_width;
 
         if (!t.floating) {
-            self.i3Remove(t);
+            self.i3Remove(t.workspace, t);
             t.floating = true;
             c.wlr_scene_node_reparent(&t.container.node, self.layer_floating);
             c.wlr_scene_node_raise_to_top(&t.container.node);
@@ -1070,7 +1218,7 @@ const Server = struct {
             t.float_w = t.cur_w;
             t.float_h = t.cur_h;
             t.floating = false;
-            self.i3Insert(t);
+            self.i3Insert(t.workspace, t);
             c.wlr_scene_node_reparent(&t.container.node, self.layer_tiled);
             const all_edges: u32 = c.WLR_EDGE_TOP | c.WLR_EDGE_BOTTOM | c.WLR_EDGE_LEFT | c.WLR_EDGE_RIGHT;
             _ = c.wlr_xdg_toplevel_set_tiled(t.xdg_toplevel, all_edges);
@@ -1182,10 +1330,12 @@ const Server = struct {
         }
         self.lock.applyColors(nowMs());
 
-        const restore = self.lock.saved_focus orelse if (self.toplevels.items.len > 0)
-            self.toplevels.items[self.toplevels.items.len - 1]
-        else
-            null;
+        const restore = blk: {
+            if (self.lock.saved_focus) |sf| {
+                if (sf.mapped and sf.workspace == self.active_ws) break :blk sf;
+            }
+            break :blk self.lastToplevelOnWorkspace(self.active_ws);
+        };
         self.lock.saved_focus = null;
 
         // Re-apply keyboard focus cleanly
@@ -1369,21 +1519,20 @@ const Server = struct {
     }
 
     fn cycleFocus(self: *Server, step: isize) void {
-        const len = self.toplevels.items.len;
+        var ws_list: [128]*Toplevel = undefined;
+        var len: usize = 0;
+        var cur_idx: usize = 0;
+        for (self.toplevels.items) |t| {
+            if (t.workspace != self.active_ws) continue;
+            if (len >= ws_list.len) break;
+            if (self.focused == t) cur_idx = len;
+            ws_list[len] = t;
+            len += 1;
+        }
         if (len < 2) return;
 
-        var cur_idx: usize = 0;
-        if (self.focused) |f| {
-            for (self.toplevels.items, 0..) |t, i| {
-                if (t == f) {
-                    cur_idx = i;
-                    break;
-                }
-            }
-        }
-
         const next_idx: usize = @intCast(@mod(@as(isize, @intCast(cur_idx)) + step, @as(isize, @intCast(len))));
-        self.focusToplevel(self.toplevels.items[next_idx]);
+        self.focusToplevel(ws_list[next_idx]);
     }
 
     fn toplevelAt(self: *Server, lx: f64, ly: f64, surface_out: *?*c.wlr_surface, sx: *f64, sy: *f64) ?*Toplevel {
@@ -1459,8 +1608,11 @@ const Toplevel = struct {
     xdg_toplevel: *c.wlr_xdg_toplevel,
     container: *c.wlr_scene_tree,
     xdg_tree: *c.wlr_scene_tree,
+    popup_tree: *c.wlr_scene_tree,
     border_rect: *c.wlr_scene_rect,
     mapped: bool = false,
+    was_scaled: bool = false,
+    workspace: usize = 0,
 
     floating: bool = false,
     fullscreen: bool = false,
@@ -1496,9 +1648,38 @@ const Toplevel = struct {
     request_maximize: c.wl_listener = undefined,
     request_fullscreen: c.wl_listener = undefined,
 
+    fn applyClip(self: *Toplevel) void {
+        if (self.geom_anim_active) return;
+        const clamped_bw = @max(0, self.cur_bw);
+        const cw = @max(1, self.vis_w - 2 * clamped_bw);
+        const ch = @max(1, self.vis_h - 2 * clamped_bw);
+        const geo = self.xdg_toplevel.base.*.geometry;
+        var clip = c.wlr_box{
+            .x = geo.x,
+            .y = geo.y,
+            .width = cw,
+            .height = ch,
+        };
+        c.wlr_scene_subsurface_tree_set_clip(&self.xdg_tree.node, &clip);
+    }
+
     fn applyCornerRadius(self: *Toplevel) void {
-        var radius: c_int = if (self.fullscreen) 0 else self.server.config.corner_radius;
-        c.wlr_scene_node_for_each_buffer(&self.xdg_tree.node, setBufferCornerRadiusCb, &radius);
+        const clamped_bw = @max(0, self.cur_bw);
+        const slot_w = @max(1, self.vis_w - 2 * clamped_bw);
+        const slot_h = @max(1, self.vis_h - 2 * clamped_bw);
+        const geo = self.xdg_toplevel.base.*.geometry;
+        const eff_w = if (!self.geom_anim_active and geo.width > 0) @min(slot_w, geo.width) else slot_w;
+        const eff_h = if (!self.geom_anim_active and geo.height > 0) @min(slot_h, geo.height) else slot_h;
+        const max_r = @divTrunc(@min(eff_w, eff_h), 2);
+        const raw_r = if (self.fullscreen) 0 else self.server.config.corner_radius;
+        var ctx = CornerCtx{
+            .win_x = self.vis_x + clamped_bw,
+            .win_y = self.vis_y + clamped_bw,
+            .win_w = eff_w,
+            .win_h = eff_h,
+            .radius = std.math.clamp(raw_r, 0, max_r),
+        };
+        c.wlr_scene_node_for_each_buffer(&self.xdg_tree.node, setBufferCornerRadiusCb, &ctx);
     }
 
     fn applyVisualGeometry(self: *Toplevel, vx: i32, vy: i32, vw: i32, vh: i32, bw: i32, is_animating: bool) void {
@@ -1514,9 +1695,11 @@ const Toplevel = struct {
 
         c.wlr_scene_node_set_position(&self.container.node, vx, vy);
         c.wlr_scene_node_set_position(&self.xdg_tree.node, clamped_bw, clamped_bw);
+        c.wlr_scene_node_set_position(&self.popup_tree.node, clamped_bw, clamped_bw);
         configureHollowBorder(self.border_rect, 0, 0, cw + 2 * clamped_bw, ch + 2 * clamped_bw, clamped_bw, radius);
 
         if (is_animating) {
+            c.wlr_scene_subsurface_tree_set_clip(&self.xdg_tree.node, null);
             const geom = self.xdg_toplevel.base.*.geometry;
             const base_w = if (geom.width > 0) geom.width else @max(1, self.cur_w - 2 * clamped_bw);
             const base_h = if (geom.height > 0) geom.height else @max(1, self.cur_h - 2 * clamped_bw);
@@ -1526,9 +1709,14 @@ const Toplevel = struct {
                 .restore = false,
             };
             c.wlr_scene_node_for_each_buffer(&self.xdg_tree.node, scaleSurfaceBufferCb, &ctx);
+            self.was_scaled = true;
         } else {
-            var ctx = ScaleCtx{ .scale_x = 1.0, .scale_y = 1.0, .restore = true };
-            c.wlr_scene_node_for_each_buffer(&self.xdg_tree.node, scaleSurfaceBufferCb, &ctx);
+            if (self.was_scaled) {
+                var ctx = ScaleCtx{ .scale_x = 1.0, .scale_y = 1.0, .restore = true };
+                c.wlr_scene_node_for_each_buffer(&self.xdg_tree.node, scaleSurfaceBufferCb, &ctx);
+                self.was_scaled = false;
+            }
+            self.applyClip();
         }
         self.applyCornerRadius();
     }
@@ -1538,7 +1726,7 @@ const Toplevel = struct {
         const cw = @max(1, slot_w - 2 * clamped_bw);
         const ch = @max(1, slot_h - 2 * clamped_bw);
 
-        const changed = self.cur_x != x or self.cur_y != y or self.cur_w != slot_w or self.cur_h != slot_h;
+        const changed = self.cur_x != x or self.cur_y != y or self.cur_w != slot_w or self.cur_h != slot_h or self.cur_bw != clamped_bw;
 
         self.cur_x = x;
         self.cur_y = y;
@@ -1715,12 +1903,14 @@ fn applyOutputConfig(server: *Server, wlr_output: *c.wlr_output) void {
 
     if (c.wlr_output_commit_state(wlr_output, &state)) {
         if (chosen_mode) |mode| {
+            const hz_int: u32 = @intCast(@max(0, @divTrunc(mode.refresh, 1000)));
+            const hz_frac: u32 = @intCast(@max(0, @divTrunc(@mod(mode.refresh, 1000), 10)));
             std.log.info("output {s}: mode {d}x{d} @ {d}.{d:0>2} Hz (vrr={})", .{
                 name,
                 mode.width,
                 mode.height,
-                @divTrunc(mode.refresh, 1000),
-                @divTrunc(@mod(mode.refresh, 1000), 10),
+                hz_int,
+                hz_frac,
                 server.config.adaptive_sync,
             });
         }
@@ -1806,6 +1996,13 @@ fn handleOutputFrame(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) v
 
     const anim_running = server.stepAnimations();
 
+    // Ensure desynchronized subsurfaces (Chromium, Electron, video players) get exact outer corner radii
+    for (server.toplevels.items) |t| {
+        if (t.mapped and t.workspace == server.active_ws) {
+            t.applyCornerRadius();
+        }
+    }
+
     const scene_output = c.wlr_scene_get_scene_output(server.scene, output.wlr_output) orelse return;
     const committed = c.wlr_scene_output_commit(scene_output, null);
     if (!output.first_frame_logged) {
@@ -1868,17 +2065,19 @@ fn handleNewXdgToplevel(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv
     const border_rect = c.wlr_scene_rect_create(container, 0, 0, &init_col) orelse @panic("OOM");
     c.wlr_scene_node_set_enabled(&border_rect.*.node, false);
     const xdg_tree = c.wlr_scene_xdg_surface_create(container, xdg_toplevel.base) orelse @panic("OOM");
+    const popup_tree = c.wlr_scene_tree_create(container) orelse @panic("OOM");
 
     toplevel.* = .{
         .server = server,
         .xdg_toplevel = xdg_toplevel,
         .container = container,
         .xdg_tree = xdg_tree,
+        .popup_tree = popup_tree,
         .border_rect = border_rect,
     };
 
     container.*.node.data = toplevel;
-    xdg_toplevel.base.*.data = xdg_tree;
+    xdg_toplevel.base.*.data = popup_tree;
 
     toplevel.map.notify = handleToplevelMap;
     c.wl_signal_add(&xdg_toplevel.base.*.surface.*.events.map, &toplevel.map);
@@ -1902,17 +2101,30 @@ fn handleNewXdgToplevel(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv
 fn handleToplevelCommit(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
     const toplevel: *Toplevel = @fieldParentPtr("commit", @as(*c.wl_listener, @ptrCast(listener)));
     if (toplevel.xdg_toplevel.base.*.initial_commit) {
-        const all_edges: u32 = c.WLR_EDGE_TOP | c.WLR_EDGE_BOTTOM | c.WLR_EDGE_LEFT | c.WLR_EDGE_RIGHT;
-        _ = c.wlr_xdg_toplevel_set_tiled(toplevel.xdg_toplevel, all_edges);
-
         var box: c.wlr_box = undefined;
         c.wlr_output_layout_get_box(toplevel.server.output_layout, null, &box);
         if (box.width > 0 and box.height > 0) {
             _ = c.wlr_xdg_toplevel_set_bounds(toplevel.xdg_toplevel, box.width, box.height);
         }
 
-        _ = c.wlr_xdg_toplevel_set_size(toplevel.xdg_toplevel, 0, 0);
+        if (toplevel.fullscreen or toplevel.xdg_toplevel.requested.fullscreen) {
+            toplevel.fullscreen = true;
+            _ = c.wlr_xdg_toplevel_set_fullscreen(toplevel.xdg_toplevel, true);
+            _ = c.wlr_xdg_toplevel_set_tiled(toplevel.xdg_toplevel, c.WLR_EDGE_NONE);
+            if (box.width > 0 and box.height > 0) {
+                _ = c.wlr_xdg_toplevel_set_size(toplevel.xdg_toplevel, box.width, box.height);
+            } else {
+                _ = c.wlr_xdg_toplevel_set_size(toplevel.xdg_toplevel, 0, 0);
+            }
+        } else {
+            const all_edges: u32 = c.WLR_EDGE_TOP | c.WLR_EDGE_BOTTOM | c.WLR_EDGE_LEFT | c.WLR_EDGE_RIGHT;
+            _ = c.wlr_xdg_toplevel_set_tiled(toplevel.xdg_toplevel, all_edges);
+            _ = c.wlr_xdg_toplevel_set_size(toplevel.xdg_toplevel, 0, 0);
+        }
     } else if (toplevel.mapped) {
+        if (!toplevel.geom_anim_active) {
+            toplevel.applyClip();
+        }
         toplevel.applyCornerRadius();
     }
 }
@@ -1922,8 +2134,20 @@ fn handleToplevelMap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) v
     const server = toplevel.server;
 
     toplevel.mapped = true;
+    toplevel.workspace = server.active_ws;
     server.toplevels.append(allocator, toplevel) catch @panic("OOM");
-    server.i3Insert(toplevel);
+    server.i3Insert(server.active_ws, toplevel);
+
+    if (toplevel.fullscreen or toplevel.xdg_toplevel.requested.fullscreen) {
+        toplevel.fullscreen = true;
+        c.wlr_scene_node_reparent(&toplevel.container.node, server.layer_fullscreen);
+        c.wlr_scene_node_raise_to_top(&toplevel.container.node);
+        if (toplevel.xdg_toplevel.base.*.initialized) {
+            _ = c.wlr_xdg_toplevel_set_fullscreen(toplevel.xdg_toplevel, true);
+            _ = c.wlr_xdg_toplevel_set_tiled(toplevel.xdg_toplevel, c.WLR_EDGE_NONE);
+        }
+    }
+
     server.arrangeTiling();
     server.focusToplevel(toplevel);
 
@@ -1940,7 +2164,7 @@ fn handleToplevelMap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) v
         toplevel.opacity = 1.0;
     }
 
-    if (server.config.zoom_animation and server.config.zoom_duration_ms > 0 and toplevel.cur_w > 0 and toplevel.cur_h > 0) {
+    if (!toplevel.fullscreen and server.config.zoom_animation and server.config.zoom_duration_ms > 0 and toplevel.cur_w > 0 and toplevel.cur_h > 0) {
         const ratio: f64 = server.config.zoom_ratio;
         const sw: i32 = @max(1, @as(i32, @intFromFloat(@round(@as(f64, @floatFromInt(toplevel.cur_w)) * ratio))));
         const sh: i32 = @max(1, @as(i32, @intFromFloat(@round(@as(f64, @floatFromInt(toplevel.cur_h)) * ratio))));
@@ -1967,11 +2191,15 @@ fn handleToplevelUnmap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c)
 
     if (server.grab.toplevel == toplevel) server.grab = .{};
     if (server.lock.saved_focus == toplevel) server.lock.saved_focus = null;
-    server.i3Remove(toplevel);
+    server.i3Remove(toplevel.workspace, toplevel);
+    for (&server.ws_focused) |*wf| {
+        if (wf.* == toplevel) wf.* = null;
+    }
 
-    // Capture a fade-out snapshot before the window disappears
-    server.spawnGhostFade(toplevel);
-    server.i3Remove(toplevel);
+    // Capture a fade-out snapshot if closing on the visible workspace
+    if (toplevel.workspace == server.active_ws) {
+        server.spawnGhostFade(toplevel);
+    }
 
     toplevel.mapped = false;
     toplevel.fade_in_active = false;
@@ -1985,11 +2213,7 @@ fn handleToplevelUnmap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c)
     }
 
     if (server.focused == toplevel) {
-        const next_focus = if (server.toplevels.items.len > 0)
-            server.toplevels.items[server.toplevels.items.len - 1]
-        else
-            null;
-        server.focusToplevel(next_focus);
+        server.focusToplevel(server.lastToplevelOnWorkspace(server.active_ws));
     }
     server.arrangeTiling();
 }
@@ -1999,7 +2223,10 @@ fn handleToplevelDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.
     const server = toplevel.server;
     if (server.grab.toplevel == toplevel) server.grab = .{};
     if (server.lock.saved_focus == toplevel) server.lock.saved_focus = null;
-    server.i3Remove(toplevel);
+    server.i3Remove(toplevel.workspace, toplevel);
+    for (&server.ws_focused) |*wf| {
+        if (wf.* == toplevel) wf.* = null;
+    }
 
     if (toplevel.mapped) {
         for (server.toplevels.items, 0..) |item, i| {
@@ -2030,15 +2257,16 @@ fn handleToplevelRequestMaximize(listener: [*c]c.wl_listener, _: ?*anyopaque) ca
 
 fn handleToplevelRequestFullscreen(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
     const toplevel: *Toplevel = @fieldParentPtr("request_fullscreen", @as(*c.wl_listener, @ptrCast(listener)));
-    if (toplevel.xdg_toplevel.base.*.initialized) {
-        _ = c.wlr_xdg_surface_schedule_configure(toplevel.xdg_toplevel.base);
-    }
+    toplevel.server.setFullscreen(toplevel, toplevel.xdg_toplevel.requested.fullscreen);
 }
 
 fn handleNewXdgPopup(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     const server: *Server = @fieldParentPtr("new_xdg_popup", @as(*c.wl_listener, @ptrCast(listener)));
     const xdg_popup: *c.wlr_xdg_popup = @ptrCast(@alignCast(data.?));
-    const parent = c.wlr_xdg_surface_try_from_wlr_surface(xdg_popup.parent) orelse return;
+    // Layer-shell popups (e.g. waybar tooltips/sliders) start with parent == NULL
+    // and are attached via handleLayerNewPopup instead.
+    const parent_surf = xdg_popup.parent orelse return;
+    const parent = c.wlr_xdg_surface_try_from_wlr_surface(parent_surf) orelse return;
     const parent_tree: *c.wlr_scene_tree = @ptrCast(@alignCast(parent.*.data orelse return));
 
     xdg_popup.base.*.data = c.wlr_scene_xdg_surface_create(parent_tree, xdg_popup.base);
@@ -2060,34 +2288,36 @@ fn handlePopupCommit(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) v
     const popup: *Popup = @fieldParentPtr("commit", @as(*c.wl_listener, @ptrCast(listener)));
     if (popup.xdg_popup.base.*.initial_commit) {
         // Safe to unconstrain now: surface->initialized is guaranteed true on initial_commit
-        if (c.wlr_xdg_surface_try_from_wlr_surface(popup.xdg_popup.parent)) |parent| {
-            if (parent.*.data) |pt_ptr| {
-                var tree: ?*c.wlr_scene_tree = @ptrCast(@alignCast(pt_ptr));
-                while (tree) |tr| : (tree = tr.node.parent) {
-                    if (tr.node.data) |ptr| {
-                        const toplevel: *Toplevel = @ptrCast(@alignCast(ptr));
-                        var out_box: c.wlr_box = undefined;
-                        c.wlr_output_layout_get_box(popup.server.output_layout, null, &out_box);
-                        if (out_box.width > 0 and out_box.height > 0) {
-                            out_box.x -= toplevel.container.node.x + toplevel.xdg_tree.node.x;
-                            out_box.y -= toplevel.container.node.y + toplevel.xdg_tree.node.y;
-                            c.wlr_xdg_popup_unconstrain_from_box(popup.xdg_popup, &out_box);
-                            return;
+        if (popup.xdg_popup.parent) |parent_surf| {
+            if (c.wlr_xdg_surface_try_from_wlr_surface(parent_surf)) |parent| {
+                if (parent.*.data) |pt_ptr| {
+                    var tree: ?*c.wlr_scene_tree = @ptrCast(@alignCast(pt_ptr));
+                    while (tree) |tr| : (tree = tr.node.parent) {
+                        if (tr.node.data) |ptr| {
+                            const toplevel: *Toplevel = @ptrCast(@alignCast(ptr));
+                            var out_box: c.wlr_box = undefined;
+                            c.wlr_output_layout_get_box(popup.server.output_layout, null, &out_box);
+                            if (out_box.width > 0 and out_box.height > 0) {
+                                out_box.x -= toplevel.container.node.x + toplevel.xdg_tree.node.x;
+                                out_box.y -= toplevel.container.node.y + toplevel.xdg_tree.node.y;
+                                c.wlr_xdg_popup_unconstrain_from_box(popup.xdg_popup, &out_box);
+                                return;
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
-            }
-        } else if (c.wlr_layer_surface_v1_try_from_wlr_surface(popup.xdg_popup.parent)) |layer_parent| {
-            if (layer_parent.*.data) |pt_ptr| {
-                const layer_tree: *c.wlr_scene_tree = @ptrCast(@alignCast(pt_ptr));
-                var out_box: c.wlr_box = undefined;
-                c.wlr_output_layout_get_box(popup.server.output_layout, null, &out_box);
-                if (out_box.width > 0 and out_box.height > 0) {
-                    out_box.x -= layer_tree.node.x;
-                    out_box.y -= layer_tree.node.y;
-                    c.wlr_xdg_popup_unconstrain_from_box(popup.xdg_popup, &out_box);
-                    return;
+            } else if (c.wlr_layer_surface_v1_try_from_wlr_surface(parent_surf)) |layer_parent| {
+                if (layer_parent.*.data) |pt_ptr| {
+                    const layer_tree: *c.wlr_scene_tree = @ptrCast(@alignCast(pt_ptr));
+                    var out_box: c.wlr_box = undefined;
+                    c.wlr_output_layout_get_box(popup.server.output_layout, null, &out_box);
+                    if (out_box.width > 0 and out_box.height > 0) {
+                        out_box.x -= layer_tree.node.x;
+                        out_box.y -= layer_tree.node.y;
+                        c.wlr_xdg_popup_unconstrain_from_box(popup.xdg_popup, &out_box);
+                        return;
+                    }
                 }
             }
         }
@@ -2477,10 +2707,21 @@ fn handleKeyboardKey(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c
 
     var handled = false;
     if ((mods & server.mod_mask) != 0 and event.state == c.WL_KEYBOARD_KEY_STATE_PRESSED) {
-        var i: usize = 0;
-        while (i < @as(usize, @intCast(nsyms))) : (i += 1) {
-            if (handleKeybinding(server, syms[i])) {
-                handled = true;
+        // Workspaces 1..9 via evdev keycodes (layout- & Shift-independent)
+        if (event.keycode >= c.KEY_1 and event.keycode <= c.KEY_9) {
+            const ws: usize = @intCast(event.keycode - c.KEY_1);
+            if ((mods & c.WLR_MODIFIER_SHIFT) != 0) {
+                server.moveFocusedToWorkspace(ws);
+            } else {
+                server.switchWorkspace(ws);
+            }
+            handled = true;
+        } else {
+            var i: usize = 0;
+            while (i < @as(usize, @intCast(nsyms))) : (i += 1) {
+                if (handleKeybinding(server, syms[i])) {
+                    handled = true;
+                }
             }
         }
     }
@@ -2525,6 +2766,9 @@ fn handleRequestActivate(listener: [*c]c.wl_listener, data: ?*anyopaque) callcon
 
     for (server.toplevels.items) |t| {
         if (t.xdg_toplevel.base == xdg_surface) {
+            if (t.workspace != server.active_ws) {
+                server.switchWorkspace(t.workspace);
+            }
             server.focusToplevel(t);
             break;
         }
@@ -2705,6 +2949,7 @@ pub fn main() !void {
     const layer_tiled = c.wlr_scene_tree_create(&scene.*.tree) orelse return error.SceneTreeFailed;
     const layer_floating = c.wlr_scene_tree_create(&scene.*.tree) orelse return error.SceneTreeFailed;
     const layer_top = c.wlr_scene_tree_create(&scene.*.tree) orelse return error.SceneTreeFailed;
+    const layer_fullscreen = c.wlr_scene_tree_create(&scene.*.tree) orelse return error.SceneTreeFailed;
     const layer_fade = c.wlr_scene_tree_create(&scene.*.tree) orelse return error.SceneTreeFailed;
     const layer_overlay = c.wlr_scene_tree_create(&scene.*.tree) orelse return error.SceneTreeFailed;
     const layer_lock = c.wlr_scene_tree_create(&scene.*.tree) orelse return error.SceneTreeFailed;
@@ -2766,6 +3011,7 @@ pub fn main() !void {
         .layer_tiled = layer_tiled,
         .layer_floating = layer_floating,
         .layer_top = layer_top,
+        .layer_fullscreen = layer_fullscreen,
         .layer_fade = layer_fade,
         .layer_overlay = layer_overlay,
         .layer_lock = layer_lock,
@@ -2785,7 +3031,9 @@ pub fn main() !void {
     defer server.outputs.deinit(allocator);
     defer server.toplevels.deinit(allocator);
     defer server.layer_surfaces.deinit(allocator);
-    defer Server.i3FreeTree(server.i3_root);
+    defer {
+        for (server.i3_roots) |root| Server.i3FreeTree(root);
+    }
     defer {
         for (server.ghosts.items) |g| g.deinit();
         server.ghosts.deinit(allocator);
