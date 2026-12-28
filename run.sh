@@ -1,15 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Resolve PortableWM root dynamically so the folder works from any path
-ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# Resolve real installation directory (works through /usr/bin/portablewm symlink too)
+SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+INSTALL_ROOT="$(cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)"
+
+# Portable mode when folder is writable (e.g. ~/PortableWM or USB drive);
+# System-package mode (/opt/portablewm) isolates user state into ~/.portablewm
+if [[ -w "$INSTALL_ROOT" ]]; then
+    ROOT="$INSTALL_ROOT"
+else
+    ROOT="${PORTABLEWM_HOME:-$HOME/.portablewm}"
+fi
 
 mkdir -p \
-    "$ROOT/bin" \
     "$ROOT/config" \
     "$ROOT/assets" \
     "$ROOT/state/data" \
     "$ROOT/state/cache"
+
+# Seed default config and wallpaper on first run in system-installed mode
+if [[ "$ROOT" != "$INSTALL_ROOT" ]]; then
+    if [[ ! -f "$ROOT/config/portablewm.conf" && -f "$INSTALL_ROOT/config/portablewm.conf" ]]; then
+        cp "$INSTALL_ROOT/config/portablewm.conf" "$ROOT/config/portablewm.conf"
+    fi
+    if [[ ! -f "$ROOT/assets/wallpaper.png" && -f "$INSTALL_ROOT/assets/wallpaper.png" ]]; then
+        cp "$INSTALL_ROOT/assets/wallpaper.png" "$ROOT/assets/wallpaper.png"
+    fi
+fi
 
 # Save original host XDG paths so user apps (e.g. kitty) keep their real profiles
 export PORTABLEWM_ROOT="$ROOT"
@@ -24,17 +42,17 @@ export XDG_CONFIG_HOME="$ROOT/config"
 export XDG_DATA_HOME="$ROOT/state/data"
 export XDG_STATE_HOME="$ROOT/state"
 export XDG_CACHE_HOME="$ROOT/state/cache"
-export XDG_DATA_DIRS="$ROOT/assets:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export XDG_DATA_DIRS="$ROOT/assets:$INSTALL_ROOT/assets:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 
 # Keep host and system cursor themes discoverable despite XDG_DATA_HOME isolation
-export XCURSOR_PATH="${XCURSOR_PATH:-$ROOT/assets/icons:$PORTABLEWM_HOST_XDG_DATA_HOME/icons:$HOME/.icons:/usr/share/icons}"
+export XCURSOR_PATH="${XCURSOR_PATH:-$ROOT/assets/icons:$INSTALL_ROOT/assets/icons:$PORTABLEWM_HOST_XDG_DATA_HOME/icons:$HOME/.icons:/usr/share/icons}"
 export XDG_SESSION_TYPE="wayland"
 export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-PortableWM}"
 
-BIN="$ROOT/bin/portablewm"
+BIN="$INSTALL_ROOT/bin/portablewm"
 if [[ ! -x "$BIN" ]]; then
     echo "PortableWM binary not found at $BIN" >&2
-    echo "Build it first with: zig build" >&2
+    echo "Build it first with: zig build -Doptimize=ReleaseSafe" >&2
     exit 1
 fi
 

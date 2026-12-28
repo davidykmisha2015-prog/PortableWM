@@ -1,0 +1,74 @@
+# Maintainer: PortableWM Contributors
+pkgname=portablewm
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Experimental portable Wayland tiling compositor (Zig + wlroots + scenefx)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/your-username/PortableWM"
+license=('MIT')
+depends=(
+    'bash'
+    'libjpeg-turbo'
+    'libpng'
+    'libwebp'
+    'libxkbcommon'
+    'pam'
+    'pixman'
+    'scenefx'
+    'wayland'
+    'wlroots0.20'
+)
+makedepends=(
+    'pkgconf'
+    'wayland-protocols'
+    'zig'
+)
+optdepends=(
+    'kitty: default terminal emulator (Mod+Enter)'
+    'rofi: application launcher (Mod+D)'
+    'wofi: application launcher (Mod+Space)'
+    'waybar: status bar via wlr-layer-shell-v1'
+    'dunst: notification daemon'
+)
+source=()
+
+prepare() {
+    local repo_root
+    repo_root="$(cd -- "$startdir/../.." && pwd)"
+    rm -rf "$srcdir/build-tree"
+    mkdir -p "$srcdir/build-tree/bin"
+    cp -a "$repo_root/build.zig" "$repo_root/src" "$srcdir/build-tree/"
+}
+
+build() {
+    cd "$srcdir/build-tree"
+    ZIG_GLOBAL_CACHE_DIR="$srcdir/.zig-global-cache" \
+    zig build \
+        -Doptimize=ReleaseSafe \
+        --cache-dir "$srcdir/.zig-cache"
+}
+
+package() {
+    local repo_root
+    repo_root="$(cd -- "$startdir/../.." && pwd)"
+
+    # Self-contained install under /opt/portablewm
+    install -Dm755 "$srcdir/build-tree/zig-out/bin/portablewm" "$pkgdir/opt/portablewm/bin/portablewm"
+    install -Dm755 "$repo_root/run.sh" "$pkgdir/opt/portablewm/run.sh"
+    install -Dm644 "$repo_root/config/portablewm.conf" "$pkgdir/opt/portablewm/config/portablewm.conf"
+    install -Dm644 "$repo_root/assets/wallpaper.png" "$pkgdir/opt/portablewm/assets/wallpaper.png"
+
+    # CLI launcher in PATH
+    install -dm755 "$pkgdir/usr/bin"
+    ln -s /opt/portablewm/run.sh "$pkgdir/usr/bin/portablewm"
+
+    # Display Manager (SDDM / GDM) Wayland session entry
+    install -dm755 "$pkgdir/usr/share/wayland-sessions"
+    sed 's|/path/to/PortableWM/run.sh|/usr/bin/portablewm|g' \
+        "$repo_root/portablewm.desktop" \
+        > "$pkgdir/usr/share/wayland-sessions/portablewm.desktop"
+    chmod 644 "$pkgdir/usr/share/wayland-sessions/portablewm.desktop"
+
+    # Documentation
+    install -Dm644 "$repo_root/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

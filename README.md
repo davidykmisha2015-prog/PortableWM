@@ -43,7 +43,40 @@ PortableWM is built around three simple ideas:
 
 > **Tested stack:** Zig `0.17.x`, wlroots `0.20.x`, scenefx `0.5.x`, Arch Linux.
 
-### 1. Install Dependencies
+### Method 1: Arch Package via `PKGBUILD` (Recommended)
+
+`makepkg` automatically installs build/runtime dependencies, compiles an optimized `ReleaseSafe` binary, registers the `/usr/bin/portablewm` command, and installs the SDDM/GDM Wayland session entry:
+
+```bash
+git clone https://github.com/<your-username>/PortableWM.git
+cd PortableWM/packaging/arch
+makepkg -si
+```
+
+Optional apps used by default shortcuts / status bar:
+```bash
+sudo pacman -S --needed kitty rofi wofi waybar dunst
+```
+
+**Running after `PKGBUILD` install:**
+- **Display Manager (SDDM / GDM):** log out and pick **PortableWM** from the session list.
+- **Nested inside Hyprland / Sway / GNOME:** `PORTABLEWM_MOD=alt portablewm`
+- **From a TTY:** `portablewm`
+
+When installed system-wide (`/opt/portablewm`), PortableWM automatically creates an isolated single-folder home at `~/.portablewm/` (`config/`, `assets/`, `state/` — overrideable via `PORTABLEWM_HOME`), keeping your `~/.config` and `~/.local` untouched.
+
+To uninstall later:
+```bash
+sudo pacman -Rns portablewm
+```
+
+---
+
+### Method 2: Manual Build (100% Portable Single-Folder Mode)
+
+Use this mode if you want everything — binary, config, assets, and logs — inside one movable folder (e.g. `~/PortableWM` or a USB drive) with zero system files.
+
+#### 1. Install Dependencies
 
 ```bash
 sudo pacman -S --needed \
@@ -61,70 +94,39 @@ sudo pacman -S --needed \
   kitty
 ```
 
-Optional tools used by default keybinds / desktop bar:
-```bash
-sudo pacman -S --needed rofi wofi waybar dunst
-```
-
-Verify your toolchain versions:
+Verify toolchain versions:
 ```bash
 zig version && pkg-config --modversion wlroots-0.20 scenefx-0.5
 ```
 
-### 2. Clone the Repository
+#### 2. Clone & Build
 
 ```bash
 git clone https://github.com/<your-username>/PortableWM.git
 cd PortableWM
-```
-
-### 3. Build
-
-```bash
 zig build -Doptimize=ReleaseSafe
 ```
 
-This generates protocol headers via `wayland-scanner`, compiles the compositor, and places the executable directly at `bin/portablewm`.
+This generates protocol headers via `wayland-scanner`, compiles the compositor, and writes the executable to `bin/portablewm`.
 
-### 4. Run PortableWM
+#### 3. Run
 
-Choose whichever launch mode fits you best:
+- **Nested inside an existing Wayland desktop** (`Alt` as `Mod` to avoid host `Super` conflicts):
+  ```bash
+  PORTABLEWM_MOD=alt ./run.sh
+  ```
+- **Bare metal from a TTY** (`Ctrl+Alt+F3`, log in, uses `Super` as `Mod`):
+  ```bash
+  ./run.sh
+  ```
+- **Optional manual SDDM session registration:**
+  ```bash
+  sed "s|/path/to/PortableWM|$PWD|g" portablewm.desktop | sudo tee /usr/share/wayland-sessions/portablewm.desktop > /dev/null
+  ```
 
-#### Option A: Nested inside an existing Wayland desktop (recommended for first test)
+---
 
-Use `PORTABLEWM_MOD=alt` so keybindings don't clash with your host compositor's `Super` key:
-
-```bash
-PORTABLEWM_MOD=alt ./run.sh
-```
-
-#### Option B: Bare metal directly from a TTY (100% portable, zero system files)
-
-1. Switch to a free TTY (e.g. `Ctrl+Alt+F3`) and log in.
-2. Run:
-   ```bash
-   cd /path/to/PortableWM
-   ./run.sh
-   ```
-   *(Default modifier on bare metal is `Super`.)*
-
-#### Option C: Add as an SDDM / Display Manager Session
-
-Run this inside your `PortableWM` directory to register it with SDDM (substituting the real path automatically):
-
-```bash
-sed "s|/path/to/PortableWM|$PWD|g" portablewm.desktop | sudo tee /usr/share/wayland-sessions/portablewm.desktop > /dev/null
-```
-
-Then log out and select **PortableWM** in your display manager.  
-Session logs are automatically written to `state/portablewm.log`.
-
-To remove the SDDM session later:
-```bash
-sudo rm /usr/share/wayland-sessions/portablewm.desktop
-```
-
-### 5. Verify XDG Isolation
+### Verify XDG Isolation
 
 Inside a `kitty` terminal opened within PortableWM:
 
@@ -142,14 +144,17 @@ tr '\0' '\n' < /proc/$(pgrep -n portablewm)/environ | grep -E '^XDG_(CONFIG|DATA
 
 ```text
 PortableWM/
-├── assets/          # Bundled assets (default gradient wallpaper.png, optional icons/)
-├── bin/             # Compiled portablewm binary
-├── config/          # Isolated XDG_CONFIG_HOME (portablewm.conf)
-├── src/             # Zig compositor + C helpers (wallpaper decoder, PAM lock)
-├── state/           # Isolated XDG_STATE_HOME, cache, and session log
-├── build.zig        # Zig 0.17 build configuration
-├── run.sh           # Portable launcher with XDG isolation
-└── portablewm.desktop
+├── assets/               # Bundled assets (default gradient wallpaper.png, optional icons/)
+├── bin/                  # Compiled portablewm binary (manual build)
+├── config/               # Isolated XDG_CONFIG_HOME (portablewm.conf)
+├── packaging/
+│   └── arch/
+│       └── PKGBUILD      # Official Arch Linux package build script
+├── src/                  # Zig compositor + C helpers (wallpaper decoder, PAM lock)
+├── state/                # Isolated XDG_STATE_HOME, cache, and session log
+├── build.zig             # Zig 0.17 build configuration
+├── run.sh                # Launcher (auto-detects portable folder vs /opt/portablewm install)
+└── portablewm.desktop    # Wayland session template
 ```
 
 ---
