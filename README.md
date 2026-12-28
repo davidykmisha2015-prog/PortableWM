@@ -49,7 +49,7 @@ PortableWM is built around three simple ideas:
 `makepkg` automatically installs build/runtime dependencies, compiles an optimized `ReleaseSafe` binary, registers the `/usr/bin/portablewm` command, and installs the SDDM/GDM Wayland session entry:
 
 ```bash
-git clone https://github.com/davidykmisha2015-prog/PortageWM
+git clone https://github.com/davidykmisha2015-prog/PortableWM
 cd PortableWM/packaging/arch
 makepkg -si
 ```
