@@ -64,7 +64,7 @@ sudo pacman -S --needed kitty rofi wofi waybar dunst
 - **Nested inside Hyprland / Sway / GNOME:** `PORTABLEWM_MOD=alt portablewm`
 - **From a TTY:** `portablewm`
 
-When installed system-wide (`/opt/portablewm`), PortableWM automatically creates an isolated single-folder home at `~/.portablewm/` (`config/`, `assets/`, `state/` — overrideable via `PORTABLEWM_HOME`), keeping your `~/.config` and `~/.local` untouched.
+When installed system-wide (`/opt/portablewm`), PortableWM automatically creates an isolated single-folder home at `~/PortableWM/` (`config/`, `assets/`, `state/` — overrideable via `PORTABLEWM_HOME`), keeping your `~/.config` and `~/.local` untouched.
 
 To uninstall later:
 ```bash

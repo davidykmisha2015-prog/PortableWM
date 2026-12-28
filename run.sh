@@ -6,11 +6,11 @@ SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
 INSTALL_ROOT="$(cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)"
 
 # Portable mode when folder is writable (e.g. ~/PortableWM or USB drive);
-# System-package mode (/opt/portablewm) isolates user state into ~/.portablewm
+# System-package mode (/opt/portablewm) keeps user config/assets/state in ~/PortableWM
 if [[ -w "$INSTALL_ROOT" ]]; then
     ROOT="$INSTALL_ROOT"
 else
-    ROOT="${PORTABLEWM_HOME:-$HOME/.portablewm}"
+    ROOT="${PORTABLEWM_HOME:-$HOME/PortableWM}"
 fi
 
 mkdir -p \
