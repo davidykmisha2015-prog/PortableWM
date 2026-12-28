@@ -19,9 +19,17 @@ pub fn build(b: *std.Build) void {
     });
     const cursor_shape_h = cursor_shape_scanner.addOutputFileArg("cursor-shape-v1-enum.h");
 
+    const ext_ws_scanner = b.addSystemCommand(&.{
+        "wayland-scanner",
+        "enum-header",
+        "/usr/share/wayland-protocols/staging/ext-workspace/ext-workspace-v1.xml",
+    });
+    const ext_ws_h = ext_ws_scanner.addOutputFileArg("ext-workspace-v1-enum.h");
+
     const proto_headers = b.addWriteFiles();
     _ = proto_headers.addCopyFile(xdg_shell_h, "xdg-shell-protocol.h");
     _ = proto_headers.addCopyFile(cursor_shape_h, "wayland-protocols/cursor-shape-v1-enum.h");
+    _ = proto_headers.addCopyFile(ext_ws_h, "wayland-protocols/ext-workspace-v1-enum.h");
 
     // Translate C headers into a Zig module (replaces @cImport in Zig 0.17)
     const c_headers = b.addTranslateC(.{

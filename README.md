@@ -33,7 +33,7 @@ PortableWM is built around three simple ideas:
   - In-process wallpaper renderer (PNG, JPEG, WebP via `libpng`, `libjpeg`, `libwebp`) with GPU aspect-fill (`cover`) scaling
   - Built-in **PAM lockscreen** (`Mod+X`) with full input isolation
 - **Wayland Ecosystem:**
-  - `wlr-layer-shell-v1` (exclusive zones + keyboard focus for **Waybar**, **Rofi**, **Wofi**, **Dunst**)
+  - `wlr-layer-shell-v1`, `ext-workspace-v1`, and `wlr-foreign-toplevel-management-v1` (exclusive zones, clickable workspaces, and open-window taskbar for **Waybar**, **Rofi**, **Wofi**, **Dunst**)
   - `xdg-shell` v6, `xdg-decoration-v1` (SSD), `xdg-activation-v1`, `xdg-output-v1`, `wp-cursor-shape-v1`, `wp-viewporter`, `wp-fractional-scale-v1`, `primary-selection-v1`
   - Auto-selects maximum monitor refresh rate (`refresh_rate = max`) + optional VRR (`adaptive_sync`) on bare metal
   - Live config hot-reload (`Mod+R`) and bare-metal VT switching (`Ctrl+Alt+F1..F12`)
@@ -214,6 +214,11 @@ zoom_ratio = 0.85
 # Monitor refresh rate on real hardware: "max" or target Hz (e.g. 165, 120, 60)
 refresh_rate = max
 adaptive_sync = off
+
+# Autostart programs on startup (supports "exec = ..." or "exec-once = ...")
+exec = waybar
+exec = dunst
+# exec = kitty
 ```
 
 ---

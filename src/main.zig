@@ -27,18 +27,25 @@ const Config = struct {
     border_color_active: [4]f32 = .{ 0.612, 0.639, 0.686, 1.0 }, // #9ca3af
     border_color_inactive: [4]f32 = .{ 0.247, 0.267, 0.318, 1.0 }, // #3f4451
     background_color: [4]f32 = .{ 0.11, 0.12, 0.15, 1.0 }, // #1c1f26
-    fade_duration_ms: i32 = 180,
-    zoom_duration_ms: i32 = 260,
-    zoom_animation: bool = false,
-    zoom_ratio: f32 = 0.85,
+    fade_duration_ms: i32 = 90,
+    zoom_duration_ms: i32 = 340,
+    zoom_animation: bool = true,
+    zoom_ratio: f32 = 0.72,
     refresh_rate_hz: i32 = 0, // 0 = auto max refresh at native resolution
     adaptive_sync: bool = false,
     wallpaper_buf: [1024]u8 = undefined,
     wallpaper_len: usize = 0,
+    autostart_bufs: [32][512]u8 = undefined,
+    autostart_lens: [32]usize = @splat(0),
+    autostart_count: usize = 0,
 
     fn wallpaperPath(self: *const Config) ?[]const u8 {
         if (self.wallpaper_len == 0) return null;
         return self.wallpaper_buf[0..self.wallpaper_len];
+    }
+
+    fn autostartCmdZ(self: *const Config, idx: usize) [*:0]const u8 {
+        return @ptrCast(&self.autostart_bufs[idx]);
     }
 };
 
@@ -80,16 +87,10 @@ fn easeOutCubic(t: f32) f32 {
     return 1.0 - inv * inv * inv;
 }
 
-// Snappy MangoWC/Hyprland-style cubic-bezier(0.05, 0.9, 0.1, 1.0)
-fn easeBezierSnappy(raw_t: f32) f32 {
+fn evalBezier(raw_t: f32, x1: f64, y1: f64, x2: f64, y2: f64) f32 {
     const t = std.math.clamp(raw_t, 0.0, 1.0);
     if (t <= 0.0) return 0.0;
     if (t >= 1.0) return 1.0;
-
-    const x1: f64 = 0.05;
-    const y1: f64 = 0.90;
-    const x2: f64 = 0.10;
-    const y2: f64 = 1.00;
 
     const cx = 3.0 * x1;
     const bx = 3.0 * (x2 - x1) - cx;
@@ -109,6 +110,26 @@ fn easeBezierSnappy(raw_t: f32) f32 {
     }
 
     return @floatCast(((ay * u + by) * u + cy) * u);
+}
+
+// Real visible springy overshoot (~4% bounce settle) for window open & tile glide
+fn easeSpring(raw_t: f32) f32 {
+    return evalBezier(raw_t, 0.34, 1.35, 0.64, 1.00);
+}
+
+// Crisp monotone ease-out for 1:1 clipped tile dimensions (prevents border gap)
+fn easeTileSize(raw_t: f32) f32 {
+    return evalBezier(raw_t, 0.22, 1.00, 0.36, 1.00);
+}
+
+// Lively workspace slide with gentle ~2% spring settle
+fn easeWsSlide(raw_t: f32) f32 {
+    return evalBezier(raw_t, 0.28, 1.24, 0.50, 1.00);
+}
+
+// Smooth accelerating-out curve for solid close swoop (clearly visible, no FadeOut)
+fn easeClose(raw_t: f32) f32 {
+    return evalBezier(raw_t, 0.42, 0.00, 0.75, 0.55);
 }
 
 fn lerpI32(a: i32, b: i32, t: f32) i32 {
@@ -246,10 +267,18 @@ fn loadConfig() Config {
             } else if (val.len == 0) {
                 cfg.wallpaper_len = 0;
             }
+        } else if (std.mem.eql(u8, key, "exec") or std.mem.eql(u8, key, "exec-once")) {
+            if (val.len > 0 and cfg.autostart_count < cfg.autostart_bufs.len and val.len < cfg.autostart_bufs[0].len) {
+                const idx = cfg.autostart_count;
+                @memcpy(cfg.autostart_bufs[idx][0..val.len], val);
+                cfg.autostart_bufs[idx][val.len] = 0;
+                cfg.autostart_lens[idx] = val.len;
+                cfg.autostart_count += 1;
+            }
         }
     }
 
-    std.log.info("Loaded config {s}: layout={s}, gap={d}, border_width={d}, radius={d}, fade={d}ms, zoom={} ({d}ms), refresh_hz={d}, vrr={}", .{
+    std.log.info("Loaded config {s}: layout={s}, gap={d}, border_width={d}, radius={d}, fade={d}ms, zoom={} ({d}ms), refresh_hz={d}, vrr={}, autostart={d}", .{
         path_buf[0..path_len],
         @tagName(cfg.layout),
         cfg.gap,
@@ -260,6 +289,7 @@ fn loadConfig() Config {
         cfg.zoom_duration_ms,
         cfg.refresh_rate_hz,
         cfg.adaptive_sync,
+        cfg.autostart_count,
     });
     return cfg;
 }
@@ -324,10 +354,16 @@ const CornerCtx = struct {
     radius: i32,
 };
 
-fn setBufferCornerRadiusCb(scene_buf: [*c]c.wlr_scene_buffer, sx: c_int, sy: c_int, user_data: ?*anyopaque) callconv(.c) void {
+fn setBufferCornerRadiusCb(scene_buf: [*c]c.wlr_scene_buffer, _: c_int, _: c_int, user_data: ?*anyopaque) callconv(.c) void {
     const ctx: *const CornerCtx = @ptrCast(@alignCast(user_data.?));
     if (ctx.radius <= 0 or ctx.win_w <= 0 or ctx.win_h <= 0) {
         c.wlr_scene_buffer_set_corner_radii(scene_buf, cornerRadiiAll(0));
+        return;
+    }
+
+    var bx: c_int = 0;
+    var by: c_int = 0;
+    if (!c.wlr_scene_node_coords(&scene_buf.*.node, &bx, &by)) {
         return;
     }
 
@@ -356,10 +392,10 @@ fn setBufferCornerRadiusCb(scene_buf: [*c]c.wlr_scene_buffer, sx: c_int, sy: c_i
     const r: u16 = @intCast(std.math.clamp(r_i32, 0, 65535));
 
     const tol: i32 = 2;
-    const touches_left = sx <= ctx.win_x + tol;
-    const touches_top = sy <= ctx.win_y + tol;
-    const touches_right = sx + buf_w >= ctx.win_x + ctx.win_w - tol;
-    const touches_bottom = sy + buf_h >= ctx.win_y + ctx.win_h - tol;
+    const touches_left = bx <= ctx.win_x + tol;
+    const touches_top = by <= ctx.win_y + tol;
+    const touches_right = bx + buf_w >= ctx.win_x + ctx.win_w - tol;
+    const touches_bottom = by + buf_h >= ctx.win_y + ctx.win_h - tol;
 
     c.wlr_scene_buffer_set_corner_radii(scene_buf, .{
         .top_left = if (touches_top and touches_left) r else 0,
@@ -424,11 +460,14 @@ const GhostFade = struct {
     }
 };
 
-fn snapshotBufferCb(src_buf: [*c]c.wlr_scene_buffer, sx: c_int, sy: c_int, user_data: ?*anyopaque) callconv(.c) void {
+fn snapshotBufferCb(src_buf: [*c]c.wlr_scene_buffer, _: c_int, _: c_int, user_data: ?*anyopaque) callconv(.c) void {
     if (src_buf.*.buffer == null) return;
     const ghost: *GhostFade = @ptrCast(@alignCast(user_data.?));
+    var lx: c_int = 0;
+    var ly: c_int = 0;
+    if (!c.wlr_scene_node_coords(&src_buf.*.node, &lx, &ly)) return;
     const dst_buf: *c.wlr_scene_buffer = c.wlr_scene_buffer_create(ghost.tree, src_buf.*.buffer) orelse return;
-    c.wlr_scene_node_set_position(&dst_buf.node, sx, sy);
+    c.wlr_scene_node_set_position(&dst_buf.node, lx, ly);
     c.wlr_scene_buffer_set_transform(dst_buf, src_buf.*.transform);
     if (src_buf.*.src_box.width > 0 and src_buf.*.src_box.height > 0) {
         c.wlr_scene_buffer_set_source_box(dst_buf, &src_buf.*.src_box);
@@ -451,8 +490,8 @@ fn snapshotBufferCb(src_buf: [*c]c.wlr_scene_buffer, sx: c_int, sy: c_int, user_
     c.wlr_scene_buffer_set_corner_radii(dst_buf, src_buf.*.corners);
     ghost.bufs.append(allocator, .{
         .node = dst_buf,
-        .orig_x = sx,
-        .orig_y = sy,
+        .orig_x = lx,
+        .orig_y = ly,
         .orig_w = orig_w,
         .orig_h = orig_h,
     }) catch {};
@@ -611,6 +650,10 @@ const Server = struct {
     xdg_decoration_mgr: *c.wlr_xdg_decoration_manager_v1,
     xdg_activation: *c.wlr_xdg_activation_v1,
     layer_shell: *c.wlr_layer_shell_v1,
+    ext_workspace_mgr: *c.wlr_ext_workspace_manager_v1,
+    ext_workspace_group: *c.wlr_ext_workspace_group_handle_v1,
+    ext_workspaces: [num_workspaces]*c.wlr_ext_workspace_handle_v1,
+    foreign_toplevel_mgr: *c.wlr_foreign_toplevel_manager_v1,
 
     cursor: *c.wlr_cursor,
     cursor_mgr: *c.wlr_xcursor_manager,
@@ -620,6 +663,10 @@ const Server = struct {
     config: Config,
     layout_mode: LayoutMode = .dwindle,
     active_ws: usize = 0,
+    ws_anim_active: bool = false,
+    ws_anim_start_ms: i64 = 0,
+    ws_anim_from_ws: usize = 0,
+    ws_anim_dir: i32 = 1,
     ws_focused: [num_workspaces]?*Toplevel = @splat(null),
     i3_roots: [num_workspaces]?*SplitNode = @splat(null),
     i3_next_split: ?SplitDir = null,
@@ -643,6 +690,7 @@ const Server = struct {
     new_xdg_decoration: c.wl_listener = undefined,
     new_layer_surface: c.wl_listener = undefined,
     request_activate: c.wl_listener = undefined,
+    ext_workspace_commit: c.wl_listener = undefined,
 
     cursor_motion: c.wl_listener = undefined,
     cursor_motion_absolute: c.wl_listener = undefined,
@@ -1008,33 +1056,113 @@ const Server = struct {
         return null;
     }
 
-    fn switchWorkspace(self: *Server, ws: usize) void {
-        if (ws >= num_workspaces or ws == self.active_ws) return;
-        self.grab = .{};
-        self.ws_focused[self.active_ws] = self.focused;
-        self.active_ws = ws;
+    fn syncExtWorkspaces(self: *Server) void {
+        var occupied: [num_workspaces]bool = @splat(false);
+        for (self.toplevels.items) |t| {
+            if (t.mapped and t.workspace < num_workspaces) {
+                occupied[t.workspace] = true;
+            }
+        }
+        for (self.ext_workspaces, 0..) |ws_handle, i| {
+            const is_active = (i == self.active_ws);
+            // Keep workspaces 1..5 always visible (like persistent-workspaces: 5),
+            // and automatically show 6..9 whenever active or containing a window.
+            const visible = (i < 5) or is_active or occupied[i];
+            c.wlr_ext_workspace_handle_v1_set_active(ws_handle, is_active);
+            c.wlr_ext_workspace_handle_v1_set_hidden(ws_handle, !visible);
+        }
+    }
 
+    fn finishWorkspaceAnim(self: *Server) void {
+        if (!self.ws_anim_active) return;
+        self.ws_anim_active = false;
         for (self.toplevels.items) |t| {
             const visible = (t.workspace == self.active_ws);
             c.wlr_scene_node_set_enabled(&t.container.node, visible);
-            if (!visible) {
-                t.geom_anim_active = false;
+            if (visible) {
+                c.wlr_scene_node_set_position(&t.container.node, t.vis_x, t.vis_y);
+            } else {
+                c.wlr_scene_node_set_position(&t.container.node, t.cur_x, t.cur_y);
             }
         }
+    }
 
-        const target_focus = blk: {
-            if (self.ws_focused[ws]) |wf| {
-                if (wf.mapped and wf.workspace == ws) break :blk wf;
+    fn switchWorkspace(self: *Server, ws: usize) void {
+        if (ws >= num_workspaces or ws == self.active_ws) return;
+        self.finishWorkspaceAnim();
+        self.grab = .{};
+
+        const old_ws = self.active_ws;
+        self.ws_focused[old_ws] = self.focused;
+        self.active_ws = ws;
+
+        var box: c.wlr_box = undefined;
+        c.wlr_output_layout_get_box(self.output_layout, null, &box);
+        const can_slide = self.config.zoom_animation and self.config.zoom_duration_ms > 0 and box.width > 0;
+
+        if (can_slide) {
+            const dir: i32 = if (ws > old_ws) 1 else -1;
+            self.ws_anim_active = true;
+            self.ws_anim_start_ms = nowMs();
+            self.ws_anim_from_ws = old_ws;
+            self.ws_anim_dir = dir;
+
+            for (self.toplevels.items) |t| {
+                const keep_visible = (t.workspace == ws or t.workspace == old_ws);
+                c.wlr_scene_node_set_enabled(&t.container.node, keep_visible);
+                t.geom_anim_active = false;
+                t.geom_anim_scale = false;
+                if (t.workspace == old_ws) {
+                    t.applyVisualGeometry(t.cur_x, t.cur_y, t.cur_w, t.cur_h, t.cur_bw, false);
+                }
             }
-            break :blk self.lastToplevelOnWorkspace(ws);
-        };
-        self.focusToplevel(target_focus);
-        self.arrangeTiling();
+
+            const target_focus = blk: {
+                if (self.ws_focused[ws]) |wf| {
+                    if (wf.mapped and wf.workspace == ws) break :blk wf;
+                }
+                break :blk self.lastToplevelOnWorkspace(ws);
+            };
+            self.focusToplevel(target_focus);
+            self.arrangeTiling();
+
+            // Place incoming workspace off-screen at t=0 so there is no 1-frame flash
+            for (self.toplevels.items) |t| {
+                if (t.workspace == ws) {
+                    t.geom_anim_active = false;
+                    t.geom_anim_scale = false;
+                    t.applyVisualGeometry(t.cur_x, t.cur_y, t.cur_w, t.cur_h, t.cur_bw, false);
+                    c.wlr_scene_node_set_position(&t.container.node, t.vis_x + dir * box.width, t.vis_y);
+                }
+            }
+            self.scheduleAllOutputs();
+        } else {
+            for (self.toplevels.items) |t| {
+                const visible = (t.workspace == self.active_ws);
+                c.wlr_scene_node_set_enabled(&t.container.node, visible);
+                if (!visible) {
+                    t.geom_anim_active = false;
+                    t.geom_anim_scale = false;
+                }
+            }
+
+            const target_focus = blk: {
+                if (self.ws_focused[ws]) |wf| {
+                    if (wf.mapped and wf.workspace == ws) break :blk wf;
+                }
+                break :blk self.lastToplevelOnWorkspace(ws);
+            };
+            self.focusToplevel(target_focus);
+            self.arrangeTiling();
+        }
+
+        self.syncExtWorkspaces();
         std.log.info("Switched to workspace {d}", .{ws + 1});
     }
 
     fn moveFocusedToWorkspace(self: *Server, target_ws: usize) void {
         if (target_ws >= num_workspaces) return;
+        self.finishWorkspaceAnim();
         const t = self.focused orelse return;
         if (t.workspace == target_ws) return;
 
@@ -1048,12 +1176,14 @@ const Server = struct {
         }
 
         t.geom_anim_active = false;
+        t.geom_anim_scale = false;
         c.wlr_scene_node_set_enabled(&t.container.node, false);
         self.ws_focused[target_ws] = t;
 
         if (self.ws_focused[old_ws] == t) self.ws_focused[old_ws] = null;
         self.focusToplevel(self.lastToplevelOnWorkspace(old_ws));
         self.arrangeTiling();
+        self.syncExtWorkspaces();
         std.log.info("Moved window to workspace {d}", .{target_ws + 1});
     }
 
@@ -1174,6 +1304,10 @@ const Server = struct {
             c.wlr_scene_node_reparent(&t.container.node, if (t.floating) self.layer_floating else self.layer_tiled);
         }
 
+        if (t.foreign_handle) |fh| {
+            c.wlr_foreign_toplevel_handle_v1_set_fullscreen(fh, want_fs);
+        }
+
         if (t.mapped) {
             c.wlr_scene_node_set_enabled(&t.container.node, t.workspace == self.active_ws);
             self.arrangeTiling();
@@ -1227,9 +1361,8 @@ const Server = struct {
     }
 
     fn spawnGhostFade(self: *Server, t: *Toplevel) void {
-        const zoom_dur: i32 = if (self.config.zoom_animation) self.config.zoom_duration_ms else 0;
-        const total_dur = @max(self.config.fade_duration_ms, zoom_dur);
-        if (total_dur <= 0 or t.opacity <= 0.01) return;
+        if (!self.config.zoom_animation or self.config.zoom_duration_ms <= 0 or t.opacity <= 0.01) return;
+        const zoom_dur = self.config.zoom_duration_ms;
 
         const ghost_tree: *c.wlr_scene_tree = c.wlr_scene_tree_create(self.layer_fade) orelse return;
         const ghost = allocator.create(GhostFade) catch {
@@ -1251,23 +1384,39 @@ const Server = struct {
             .origin_h = t.vis_h,
             .border_bw = t.cur_bw,
             .corner_radius = if (t.fullscreen) 0 else self.config.corner_radius,
-            .zoom_enabled = self.config.zoom_animation and self.config.zoom_duration_ms > 0,
+            .zoom_enabled = true,
             .zoom_ratio = self.config.zoom_ratio,
             .start_ms = nowMs(),
-            .fade_duration_ms = self.config.fade_duration_ms,
+            .fade_duration_ms = 0,
             .zoom_duration_ms = zoom_dur,
             .start_opacity = t.opacity,
         };
 
-        c.wlr_scene_node_for_each_buffer(&t.xdg_tree.node, snapshotBufferCb, ghost);
-
-        // Snapshot hollow rounded border ring so it fades & zooms cleanly with the window
+        // Snapshot hollow rounded border ring behind buffers so close swoop keeps its border
         const col = scaleColor(base_col, t.opacity);
         if (t.border_rect.node.enabled and t.vis_w > 0 and t.vis_h > 0 and t.cur_bw > 0) {
             if (c.wlr_scene_rect_create(ghost_tree, t.vis_w, t.vis_h, &col)) |r| {
                 configureHollowBorder(r, t.vis_x, t.vis_y, t.vis_w, t.vis_h, t.cur_bw, ghost.corner_radius);
                 ghost.border_rect = r;
             }
+        }
+
+        c.wlr_scene_node_for_each_buffer(&t.xdg_tree.node, snapshotBufferCb, ghost);
+
+        if (c.getenv("PORTABLEWM_DEBUG") != null) {
+            std.log.info("Close anim spawned: bufs={d}, border={}, rect=({d},{d},{d}x{d})", .{
+                ghost.bufs.items.len,
+                ghost.border_rect != null,
+                t.vis_x,
+                t.vis_y,
+                t.vis_w,
+                t.vis_h,
+            });
+        }
+
+        if (ghost.bufs.items.len == 0 and ghost.border_rect == null) {
+            ghost.deinit();
+            return;
         }
 
         self.ghosts.append(allocator, ghost) catch {
@@ -1279,6 +1428,7 @@ const Server = struct {
 
     fn enterLockscreen(self: *Server) void {
         if (self.lock.locked) return;
+        self.finishWorkspaceAnim();
         self.grab = .{};
         self.lock.locked = true;
         self.lock.saved_focus = self.focused;
@@ -1359,7 +1509,7 @@ const Server = struct {
                     t.opacity = 1.0;
                     t.fade_in_active = false;
                 } else {
-                    t.opacity = easeOutCubic(raw_t);
+                    t.opacity = 0.35 + 0.65 * easeOutCubic(raw_t);
                     any_active = true;
                 }
                 t.applyOpacity();
@@ -1371,65 +1521,87 @@ const Server = struct {
                 const raw_t = elapsed / dur;
                 if (raw_t >= 1.0 or !self.config.zoom_animation or self.config.zoom_duration_ms <= 0) {
                     t.geom_anim_active = false;
+                    t.geom_anim_scale = false;
                     t.applyVisualGeometry(t.cur_x, t.cur_y, t.cur_w, t.cur_h, t.cur_bw, false);
                 } else {
-                    const p = easeBezierSnappy(raw_t);
-                    const vx = lerpI32(t.start_x, t.cur_x, p);
-                    const vy = lerpI32(t.start_y, t.cur_y, p);
-                    const vw = @max(1, lerpI32(t.start_w, t.cur_w, p));
-                    const vh = @max(1, lerpI32(t.start_h, t.cur_h, p));
-                    t.applyVisualGeometry(vx, vy, vw, vh, t.cur_bw, true);
+                    const p_pos = easeSpring(raw_t);
+                    const p_size = if (t.geom_anim_scale) p_pos else easeTileSize(raw_t);
+                    const vx = lerpI32(t.start_x, t.cur_x, p_pos);
+                    const vy = lerpI32(t.start_y, t.cur_y, p_pos);
+                    const vw = @max(1, lerpI32(t.start_w, t.cur_w, p_size));
+                    const vh = @max(1, lerpI32(t.start_h, t.cur_h, p_size));
+                    t.applyVisualGeometry(vx, vy, vw, vh, t.cur_bw, t.geom_anim_scale);
                     any_active = true;
                 }
             }
         }
 
-        // 2. Fade-out (+ optional zoom-out) for closed window snapshots
+        // 1b. Horizontal workspace slide (1:1 crisp pixels with subtle spring settle)
+        if (self.ws_anim_active) {
+            var box: c.wlr_box = undefined;
+            c.wlr_output_layout_get_box(self.output_layout, null, &box);
+            const dur: f32 = @floatFromInt(@max(1, self.config.zoom_duration_ms));
+            const elapsed: f32 = @floatFromInt(@max(0, now - self.ws_anim_start_ms));
+            const raw_t = elapsed / dur;
+            if (raw_t >= 1.0 or !self.config.zoom_animation or self.config.zoom_duration_ms <= 0 or box.width <= 0) {
+                self.finishWorkspaceAnim();
+            } else {
+                const p = easeWsSlide(raw_t);
+                const old_dx = lerpI32(0, -self.ws_anim_dir * box.width, p);
+                const new_dx = lerpI32(self.ws_anim_dir * box.width, 0, p);
+                for (self.toplevels.items) |t| {
+                    if (!t.mapped) continue;
+                    if (t.workspace == self.ws_anim_from_ws) {
+                        c.wlr_scene_node_set_position(&t.container.node, t.cur_x + old_dx, t.cur_y);
+                    } else if (t.workspace == self.active_ws) {
+                        c.wlr_scene_node_set_position(&t.container.node, t.vis_x + new_dx, t.vis_y);
+                    }
+                }
+                any_active = true;
+            }
+        }
+
+        // 2. Smooth close (solid swoop-shrink + drop — no FadeOut ghosting)
         var gi: usize = 0;
         while (gi < self.ghosts.items.len) {
             const g = self.ghosts.items[gi];
-            const total_dur = @max(g.fade_duration_ms, if (g.zoom_enabled) g.zoom_duration_ms else 0);
+            const total_dur = @max(1, @divTrunc(g.zoom_duration_ms * 75, 100));
             const elapsed_i = @max(0, now - g.start_ms);
-            if (total_dur <= 0 or elapsed_i >= total_dur) {
+            if (g.zoom_duration_ms <= 0 or elapsed_i >= total_dur or g.origin_w <= 0 or g.origin_h <= 0) {
                 g.deinit();
                 _ = self.ghosts.swapRemove(gi);
                 continue;
             }
             const elapsed: f32 = @floatFromInt(elapsed_i);
-            var opacity: f32 = if (g.fade_duration_ms > 0) blk: {
-                const ft = @min(1.0, elapsed / @as(f32, @floatFromInt(g.fade_duration_ms)));
-                break :blk g.start_opacity * (1.0 - easeOutCubic(ft));
-            } else g.start_opacity;
-            c.wlr_scene_node_for_each_buffer(&g.tree.node, setBufferOpacityCb, &opacity);
-
-            if (g.zoom_enabled and g.zoom_duration_ms > 0 and g.origin_w > 0 and g.origin_h > 0) {
-                const zt = @min(1.0, elapsed / @as(f32, @floatFromInt(g.zoom_duration_ms)));
-                const p = easeBezierSnappy(zt);
-                const scale: f64 = 1.0 - (1.0 - @as(f64, g.zoom_ratio)) * @as(f64, p);
-                const cx = @as(f64, @floatFromInt(g.origin_x)) + @as(f64, @floatFromInt(g.origin_w)) * 0.5;
-                const cy = @as(f64, @floatFromInt(g.origin_y)) + @as(f64, @floatFromInt(g.origin_h)) * 0.5;
-
-                for (g.bufs.items) |gb| {
-                    const nx: c_int = @intFromFloat(@round(cx + (@as(f64, @floatFromInt(gb.orig_x)) - cx) * scale));
-                    const ny: c_int = @intFromFloat(@round(cy + (@as(f64, @floatFromInt(gb.orig_y)) - cy) * scale));
-                    const nw: c_int = @max(1, @as(c_int, @intFromFloat(@round(@as(f64, @floatFromInt(gb.orig_w)) * scale))));
-                    const nh: c_int = @max(1, @as(c_int, @intFromFloat(@round(@as(f64, @floatFromInt(gb.orig_h)) * scale))));
-                    c.wlr_scene_node_set_position(&gb.node.node, nx, ny);
-                    c.wlr_scene_buffer_set_dest_size(gb.node, nw, nh);
-                }
-
-                if (g.border_rect) |r| {
-                    const sw: i32 = @max(1, @as(i32, @intFromFloat(@round(@as(f64, @floatFromInt(g.origin_w)) * scale))));
-                    const sh: i32 = @max(1, @as(i32, @intFromFloat(@round(@as(f64, @floatFromInt(g.origin_h)) * scale))));
-                    const sx: i32 = @intFromFloat(@round(cx - @as(f64, @floatFromInt(sw)) * 0.5));
-                    const sy: i32 = @intFromFloat(@round(cy - @as(f64, @floatFromInt(sh)) * 0.5));
-                    configureHollowBorder(r, sx, sy, sw, sh, g.border_bw, g.corner_radius);
-                }
+            const zt = @min(1.0, elapsed / @as(f32, @floatFromInt(total_dur)));
+            const p = easeClose(zt);
+            const scale: f64 = 1.0 - @as(f64, p);
+            if (scale <= 0.02) {
+                g.deinit();
+                _ = self.ghosts.swapRemove(gi);
+                continue;
             }
 
-            const col = scaleColor(g.border_base_color, opacity);
+            const cx = @as(f64, @floatFromInt(g.origin_x)) + @as(f64, @floatFromInt(g.origin_w)) * 0.5;
+            const orig_cy = @as(f64, @floatFromInt(g.origin_y)) + @as(f64, @floatFromInt(g.origin_h)) * 0.5;
+            const drop_y: f64 = 44.0 * @as(f64, p);
+
+            for (g.bufs.items) |gb| {
+                const nx: c_int = @intFromFloat(@round(cx + (@as(f64, @floatFromInt(gb.orig_x)) - cx) * scale));
+                const ny: c_int = @intFromFloat(@round(orig_cy + drop_y + (@as(f64, @floatFromInt(gb.orig_y)) - orig_cy) * scale));
+                const nw: c_int = @max(1, @as(c_int, @intFromFloat(@round(@as(f64, @floatFromInt(gb.orig_w)) * scale))));
+                const nh: c_int = @max(1, @as(c_int, @intFromFloat(@round(@as(f64, @floatFromInt(gb.orig_h)) * scale))));
+                c.wlr_scene_node_set_position(&gb.node.node, nx, ny);
+                c.wlr_scene_buffer_set_dest_size(gb.node, nw, nh);
+            }
+
             if (g.border_rect) |r| {
-                c.wlr_scene_rect_set_color(r, &col);
+                const sw: i32 = @max(1, @as(i32, @intFromFloat(@round(@as(f64, @floatFromInt(g.origin_w)) * scale))));
+                const sh: i32 = @max(1, @as(i32, @intFromFloat(@round(@as(f64, @floatFromInt(g.origin_h)) * scale))));
+                const sx: i32 = @intFromFloat(@round(cx - @as(f64, @floatFromInt(sw)) * 0.5));
+                const sy: i32 = @intFromFloat(@round(orig_cy + drop_y - @as(f64, @floatFromInt(sh)) * 0.5));
+                const scaled_r: i32 = @intFromFloat(@round(@as(f64, @floatFromInt(g.corner_radius)) * scale));
+                configureHollowBorder(r, sx, sy, sw, sh, g.border_bw, scaled_r);
             }
             any_active = true;
             gi += 1;
@@ -1492,6 +1664,9 @@ const Server = struct {
             if (prev.xdg_toplevel.base.*.initialized) {
                 _ = c.wlr_xdg_toplevel_set_activated(prev.xdg_toplevel, false);
             }
+            if (prev.foreign_handle) |fh| {
+                c.wlr_foreign_toplevel_handle_v1_set_activated(fh, false);
+            }
             prev.updateBorderColor(false);
         }
 
@@ -1500,6 +1675,9 @@ const Server = struct {
         if (toplevel) |t| {
             if (t.xdg_toplevel.base.*.initialized) {
                 _ = c.wlr_xdg_toplevel_set_activated(t.xdg_toplevel, true);
+            }
+            if (t.foreign_handle) |fh| {
+                c.wlr_foreign_toplevel_handle_v1_set_activated(fh, true);
             }
             t.updateBorderColor(true);
             c.wlr_scene_node_raise_to_top(&t.container.node);
@@ -1639,6 +1817,7 @@ const Toplevel = struct {
     fade_in_active: bool = false,
     fade_start_ms: i64 = 0,
     geom_anim_active: bool = false,
+    geom_anim_scale: bool = false,
     geom_anim_start_ms: i64 = 0,
 
     map: c.wl_listener = undefined,
@@ -1647,9 +1826,51 @@ const Toplevel = struct {
     destroy: c.wl_listener = undefined,
     request_maximize: c.wl_listener = undefined,
     request_fullscreen: c.wl_listener = undefined,
+    set_title: c.wl_listener = undefined,
+    set_app_id: c.wl_listener = undefined,
+
+    foreign_handle: ?*c.wlr_foreign_toplevel_handle_v1 = null,
+    foreign_activate: c.wl_listener = undefined,
+    foreign_close: c.wl_listener = undefined,
+    foreign_fullscreen: c.wl_listener = undefined,
+
+    fn attachForeignToplevel(self: *Toplevel) void {
+        if (self.foreign_handle != null) return;
+        const h = c.wlr_foreign_toplevel_handle_v1_create(self.server.foreign_toplevel_mgr) orelse return;
+        self.foreign_handle = h;
+        if (self.xdg_toplevel.title) |title| {
+            c.wlr_foreign_toplevel_handle_v1_set_title(h, title);
+        }
+        if (self.xdg_toplevel.app_id) |app_id| {
+            c.wlr_foreign_toplevel_handle_v1_set_app_id(h, app_id);
+        }
+        c.wlr_foreign_toplevel_handle_v1_set_fullscreen(h, self.fullscreen);
+        c.wlr_foreign_toplevel_handle_v1_set_activated(h, self.server.focused == self);
+        for (self.server.outputs.items) |out| {
+            c.wlr_foreign_toplevel_handle_v1_output_enter(h, out.wlr_output);
+        }
+
+        self.foreign_activate.notify = handleForeignActivate;
+        c.wl_signal_add(&h.*.events.request_activate, &self.foreign_activate);
+
+        self.foreign_close.notify = handleForeignClose;
+        c.wl_signal_add(&h.*.events.request_close, &self.foreign_close);
+
+        self.foreign_fullscreen.notify = handleForeignFullscreen;
+        c.wl_signal_add(&h.*.events.request_fullscreen, &self.foreign_fullscreen);
+    }
+
+    fn detachForeignToplevel(self: *Toplevel) void {
+        const h = self.foreign_handle orelse return;
+        c.wl_list_remove(&self.foreign_activate.link);
+        c.wl_list_remove(&self.foreign_close.link);
+        c.wl_list_remove(&self.foreign_fullscreen.link);
+        c.wlr_foreign_toplevel_handle_v1_destroy(h);
+        self.foreign_handle = null;
+    }
 
     fn applyClip(self: *Toplevel) void {
-        if (self.geom_anim_active) return;
+        if (self.geom_anim_active and self.geom_anim_scale) return;
         const clamped_bw = @max(0, self.cur_bw);
         const cw = @max(1, self.vis_w - 2 * clamped_bw);
         const ch = @max(1, self.vis_h - 2 * clamped_bw);
@@ -1664,17 +1885,23 @@ const Toplevel = struct {
     }
 
     fn applyCornerRadius(self: *Toplevel) void {
+        var win_x: c_int = 0;
+        var win_y: c_int = 0;
+        if (!c.wlr_scene_node_coords(&self.xdg_tree.node, &win_x, &win_y)) {
+            return;
+        }
         const clamped_bw = @max(0, self.cur_bw);
         const slot_w = @max(1, self.vis_w - 2 * clamped_bw);
         const slot_h = @max(1, self.vis_h - 2 * clamped_bw);
         const geo = self.xdg_toplevel.base.*.geometry;
-        const eff_w = if (!self.geom_anim_active and geo.width > 0) @min(slot_w, geo.width) else slot_w;
-        const eff_h = if (!self.geom_anim_active and geo.height > 0) @min(slot_h, geo.height) else slot_h;
+        const is_scaling = self.geom_anim_active and self.geom_anim_scale;
+        const eff_w = if (!is_scaling and geo.width > 0) @min(slot_w, geo.width) else slot_w;
+        const eff_h = if (!is_scaling and geo.height > 0) @min(slot_h, geo.height) else slot_h;
         const max_r = @divTrunc(@min(eff_w, eff_h), 2);
         const raw_r = if (self.fullscreen) 0 else self.server.config.corner_radius;
         var ctx = CornerCtx{
-            .win_x = self.vis_x + clamped_bw,
-            .win_y = self.vis_y + clamped_bw,
+            .win_x = win_x,
+            .win_y = win_y,
             .win_w = eff_w,
             .win_h = eff_h,
             .radius = std.math.clamp(raw_r, 0, max_r),
@@ -1682,7 +1909,7 @@ const Toplevel = struct {
         c.wlr_scene_node_for_each_buffer(&self.xdg_tree.node, setBufferCornerRadiusCb, &ctx);
     }
 
-    fn applyVisualGeometry(self: *Toplevel, vx: i32, vy: i32, vw: i32, vh: i32, bw: i32, is_animating: bool) void {
+    fn applyVisualGeometry(self: *Toplevel, vx: i32, vy: i32, vw: i32, vh: i32, bw: i32, scale_content: bool) void {
         const clamped_bw = @max(0, bw);
         const cw = @max(1, vw - 2 * clamped_bw);
         const ch = @max(1, vh - 2 * clamped_bw);
@@ -1698,7 +1925,7 @@ const Toplevel = struct {
         c.wlr_scene_node_set_position(&self.popup_tree.node, clamped_bw, clamped_bw);
         configureHollowBorder(self.border_rect, 0, 0, cw + 2 * clamped_bw, ch + 2 * clamped_bw, clamped_bw, radius);
 
-        if (is_animating) {
+        if (scale_content) {
             c.wlr_scene_subsurface_tree_set_clip(&self.xdg_tree.node, null);
             const geom = self.xdg_toplevel.base.*.geometry;
             const base_w = if (geom.width > 0) geom.width else @max(1, self.cur_w - 2 * clamped_bw);
@@ -1740,6 +1967,7 @@ const Toplevel = struct {
 
         const allow_anim = self.mapped and
             self.has_geometry and
+            !self.server.ws_anim_active and
             self.server.config.zoom_animation and
             self.server.config.zoom_duration_ms > 0 and
             self.server.grab.toplevel != self;
@@ -1750,10 +1978,13 @@ const Toplevel = struct {
             self.start_w = self.vis_w;
             self.start_h = self.vis_h;
             self.geom_anim_active = true;
+            // MangoWC-style: tile move/resize uses crisp 1:1 clip animation (no blurry scaling)
+            self.geom_anim_scale = false;
             self.geom_anim_start_ms = nowMs();
             self.server.scheduleAllOutputs();
         } else if (!self.geom_anim_active or !self.server.config.zoom_animation) {
             self.geom_anim_active = false;
+            self.geom_anim_scale = false;
             self.applyVisualGeometry(x, y, slot_w, slot_h, clamped_bw, false);
         }
         self.has_geometry = true;
@@ -1987,6 +2218,12 @@ fn handleNewOutput(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) 
         );
     }
 
+    c.wlr_ext_workspace_group_handle_v1_output_enter(server.ext_workspace_group, wlr_output);
+    for (server.toplevels.items) |t| {
+        if (t.foreign_handle) |fh| {
+            c.wlr_foreign_toplevel_handle_v1_output_enter(fh, wlr_output);
+        }
+    }
     server.arrangeTiling();
 }
 
@@ -1998,7 +2235,7 @@ fn handleOutputFrame(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) v
 
     // Ensure desynchronized subsurfaces (Chromium, Electron, video players) get exact outer corner radii
     for (server.toplevels.items) |t| {
-        if (t.mapped and t.workspace == server.active_ws) {
+        if (t.mapped and (t.workspace == server.active_ws or (server.ws_anim_active and t.workspace == server.ws_anim_from_ws))) {
             t.applyCornerRadius();
         }
     }
@@ -2041,6 +2278,12 @@ fn handleOutputRequestState(listener: [*c]c.wl_listener, data: ?*anyopaque) call
 fn handleOutputDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
     const output: *Output = @fieldParentPtr("destroy", @as(*c.wl_listener, @ptrCast(listener)));
     const server = output.server;
+    c.wlr_ext_workspace_group_handle_v1_output_leave(server.ext_workspace_group, output.wlr_output);
+    for (server.toplevels.items) |t| {
+        if (t.foreign_handle) |fh| {
+            c.wlr_foreign_toplevel_handle_v1_output_leave(fh, output.wlr_output);
+        }
+    }
     for (server.outputs.items, 0..) |item, i| {
         if (item == output) {
             _ = server.outputs.swapRemove(i);
@@ -2083,7 +2326,8 @@ fn handleNewXdgToplevel(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv
     c.wl_signal_add(&xdg_toplevel.base.*.surface.*.events.map, &toplevel.map);
 
     toplevel.unmap.notify = handleToplevelUnmap;
-    c.wl_signal_add(&xdg_toplevel.base.*.surface.*.events.unmap, &toplevel.unmap);
+    // Insert at HEAD so we snapshot live buffers BEFORE wlr_scene_xdg_surface disables xdg_tree on unmap
+    c.wl_list_insert(&xdg_toplevel.base.*.surface.*.events.unmap.listener_list, &toplevel.unmap.link);
 
     toplevel.commit.notify = handleToplevelCommit;
     c.wl_signal_add(&xdg_toplevel.base.*.surface.*.events.commit, &toplevel.commit);
@@ -2096,6 +2340,12 @@ fn handleNewXdgToplevel(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv
 
     toplevel.request_fullscreen.notify = handleToplevelRequestFullscreen;
     c.wl_signal_add(&xdg_toplevel.events.request_fullscreen, &toplevel.request_fullscreen);
+
+    toplevel.set_title.notify = handleToplevelSetTitle;
+    c.wl_signal_add(&xdg_toplevel.events.set_title, &toplevel.set_title);
+
+    toplevel.set_app_id.notify = handleToplevelSetAppId;
+    c.wl_signal_add(&xdg_toplevel.events.set_app_id, &toplevel.set_app_id);
 }
 
 fn handleToplevelCommit(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
@@ -2122,7 +2372,7 @@ fn handleToplevelCommit(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c
             _ = c.wlr_xdg_toplevel_set_size(toplevel.xdg_toplevel, 0, 0);
         }
     } else if (toplevel.mapped) {
-        if (!toplevel.geom_anim_active) {
+        if (!toplevel.geom_anim_active or !toplevel.geom_anim_scale) {
             toplevel.applyClip();
         }
         toplevel.applyCornerRadius();
@@ -2150,6 +2400,8 @@ fn handleToplevelMap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) v
 
     server.arrangeTiling();
     server.focusToplevel(toplevel);
+    toplevel.attachForeignToplevel();
+    server.syncExtWorkspaces();
 
     const now = nowMs();
     var started_anim = false;
@@ -2157,7 +2409,7 @@ fn handleToplevelMap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) v
     if (server.config.fade_duration_ms > 0) {
         toplevel.fade_in_active = true;
         toplevel.fade_start_ms = now;
-        toplevel.opacity = 0.0;
+        toplevel.opacity = 0.35;
         toplevel.applyOpacity();
         started_anim = true;
     } else {
@@ -2169,12 +2421,13 @@ fn handleToplevelMap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) v
         const sw: i32 = @max(1, @as(i32, @intFromFloat(@round(@as(f64, @floatFromInt(toplevel.cur_w)) * ratio))));
         const sh: i32 = @max(1, @as(i32, @intFromFloat(@round(@as(f64, @floatFromInt(toplevel.cur_h)) * ratio))));
         const sx = toplevel.cur_x + @divTrunc(toplevel.cur_w - sw, 2);
-        const sy = toplevel.cur_y + @divTrunc(toplevel.cur_h - sh, 2);
+        const sy = toplevel.cur_y + @divTrunc(toplevel.cur_h - sh, 2) + 44;
         toplevel.start_x = sx;
         toplevel.start_y = sy;
         toplevel.start_w = sw;
         toplevel.start_h = sh;
         toplevel.geom_anim_active = true;
+        toplevel.geom_anim_scale = true;
         toplevel.geom_anim_start_ms = now;
         toplevel.applyVisualGeometry(sx, sy, sw, sh, toplevel.cur_bw, true);
         started_anim = true;
@@ -2201,6 +2454,7 @@ fn handleToplevelUnmap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c)
         server.spawnGhostFade(toplevel);
     }
 
+    toplevel.detachForeignToplevel();
     toplevel.mapped = false;
     toplevel.fade_in_active = false;
     toplevel.geom_anim_active = false;
@@ -2216,6 +2470,7 @@ fn handleToplevelUnmap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c)
         server.focusToplevel(server.lastToplevelOnWorkspace(server.active_ws));
     }
     server.arrangeTiling();
+    server.syncExtWorkspaces();
 }
 
 fn handleToplevelDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
@@ -2237,13 +2492,17 @@ fn handleToplevelDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.
         }
         if (server.focused == toplevel) server.focused = null;
         server.arrangeTiling();
+        server.syncExtWorkspaces();
     }
+    toplevel.detachForeignToplevel();
     c.wl_list_remove(&toplevel.map.link);
     c.wl_list_remove(&toplevel.unmap.link);
     c.wl_list_remove(&toplevel.commit.link);
     c.wl_list_remove(&toplevel.destroy.link);
     c.wl_list_remove(&toplevel.request_maximize.link);
     c.wl_list_remove(&toplevel.request_fullscreen.link);
+    c.wl_list_remove(&toplevel.set_title.link);
+    c.wl_list_remove(&toplevel.set_app_id.link);
     c.wlr_scene_node_destroy(&toplevel.container.node);
     allocator.destroy(toplevel);
 }
@@ -2258,6 +2517,47 @@ fn handleToplevelRequestMaximize(listener: [*c]c.wl_listener, _: ?*anyopaque) ca
 fn handleToplevelRequestFullscreen(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
     const toplevel: *Toplevel = @fieldParentPtr("request_fullscreen", @as(*c.wl_listener, @ptrCast(listener)));
     toplevel.server.setFullscreen(toplevel, toplevel.xdg_toplevel.requested.fullscreen);
+}
+
+fn handleToplevelSetTitle(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+    const toplevel: *Toplevel = @fieldParentPtr("set_title", @as(*c.wl_listener, @ptrCast(listener)));
+    if (toplevel.foreign_handle) |fh| {
+        if (toplevel.xdg_toplevel.title) |title| {
+            c.wlr_foreign_toplevel_handle_v1_set_title(fh, title);
+        }
+    }
+}
+
+fn handleToplevelSetAppId(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+    const toplevel: *Toplevel = @fieldParentPtr("set_app_id", @as(*c.wl_listener, @ptrCast(listener)));
+    if (toplevel.foreign_handle) |fh| {
+        if (toplevel.xdg_toplevel.app_id) |app_id| {
+            c.wlr_foreign_toplevel_handle_v1_set_app_id(fh, app_id);
+        }
+    }
+}
+
+fn handleForeignActivate(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+    const toplevel: *Toplevel = @fieldParentPtr("foreign_activate", @as(*c.wl_listener, @ptrCast(listener)));
+    const server = toplevel.server;
+    if (server.lock.locked or !toplevel.mapped) return;
+    if (toplevel.workspace != server.active_ws) {
+        server.switchWorkspace(toplevel.workspace);
+    }
+    server.focusToplevel(toplevel);
+}
+
+fn handleForeignClose(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
+    const toplevel: *Toplevel = @fieldParentPtr("foreign_close", @as(*c.wl_listener, @ptrCast(listener)));
+    if (toplevel.server.lock.locked) return;
+    c.wlr_xdg_toplevel_send_close(toplevel.xdg_toplevel);
+}
+
+fn handleForeignFullscreen(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+    const toplevel: *Toplevel = @fieldParentPtr("foreign_fullscreen", @as(*c.wl_listener, @ptrCast(listener)));
+    if (toplevel.server.lock.locked) return;
+    const event: *c.wlr_foreign_toplevel_handle_v1_fullscreen_event = @ptrCast(@alignCast(data.?));
+    toplevel.server.setFullscreen(toplevel, event.fullscreen);
 }
 
 fn handleNewXdgPopup(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
@@ -2757,6 +3057,26 @@ fn handleCursorMotionAbsolute(listener: [*c]c.wl_listener, data: ?*anyopaque) ca
     server.processCursorMotion(event.time_msec);
 }
 
+fn handleExtWorkspaceCommit(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+    const server: *Server = @fieldParentPtr("ext_workspace_commit", @as(*c.wl_listener, @ptrCast(listener)));
+    if (server.lock.locked) return;
+    const event: *c.wlr_ext_workspace_v1_commit_event = @ptrCast(@alignCast(data.?));
+    const head = event.requests orelse return;
+
+    var cur = head.*.next;
+    while (cur != head) : (cur = cur.*.next) {
+        const req: *c.wlr_ext_workspace_v1_request = @fieldParentPtr("link", @as(*c.wl_list, @ptrCast(cur)));
+        if (req.type == c.WLR_EXT_WORKSPACE_V1_REQUEST_ACTIVATE) {
+            if (req.unnamed_0.activate.workspace) |ws_handle| {
+                const raw = @intFromPtr(ws_handle.*.data);
+                if (raw >= 1 and raw <= num_workspaces) {
+                    server.switchWorkspace(raw - 1);
+                }
+            }
+        }
+    }
+}
+
 fn handleRequestActivate(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     const server: *Server = @fieldParentPtr("request_activate", @as(*c.wl_listener, @ptrCast(listener)));
     if (server.lock.locked) return;
@@ -2948,9 +3268,9 @@ pub fn main() !void {
     const layer_bottom = c.wlr_scene_tree_create(&scene.*.tree) orelse return error.SceneTreeFailed;
     const layer_tiled = c.wlr_scene_tree_create(&scene.*.tree) orelse return error.SceneTreeFailed;
     const layer_floating = c.wlr_scene_tree_create(&scene.*.tree) orelse return error.SceneTreeFailed;
+    const layer_fade = c.wlr_scene_tree_create(&scene.*.tree) orelse return error.SceneTreeFailed;
     const layer_top = c.wlr_scene_tree_create(&scene.*.tree) orelse return error.SceneTreeFailed;
     const layer_fullscreen = c.wlr_scene_tree_create(&scene.*.tree) orelse return error.SceneTreeFailed;
-    const layer_fade = c.wlr_scene_tree_create(&scene.*.tree) orelse return error.SceneTreeFailed;
     const layer_overlay = c.wlr_scene_tree_create(&scene.*.tree) orelse return error.SceneTreeFailed;
     const layer_lock = c.wlr_scene_tree_create(&scene.*.tree) orelse return error.SceneTreeFailed;
 
@@ -2960,6 +3280,25 @@ pub fn main() !void {
     const xdg_decoration_mgr = c.wlr_xdg_decoration_manager_v1_create(wl_display) orelse return error.XdgDecorationCreateFailed;
     const xdg_activation = c.wlr_xdg_activation_v1_create(wl_display) orelse return error.XdgActivationCreateFailed;
     const layer_shell = c.wlr_layer_shell_v1_create(wl_display, 4) orelse return error.LayerShellCreateFailed;
+
+    const ext_workspace_mgr = c.wlr_ext_workspace_manager_v1_create(wl_display, 1) orelse return error.ExtWorkspaceMgrFailed;
+    const foreign_toplevel_mgr = c.wlr_foreign_toplevel_manager_v1_create(wl_display) orelse return error.ForeignToplevelMgrFailed;
+    const ext_workspace_group = c.wlr_ext_workspace_group_handle_v1_create(ext_workspace_mgr, 0) orelse return error.ExtWorkspaceGroupFailed;
+    const ws_names = [num_workspaces][*:0]const u8{ "1", "2", "3", "4", "5", "6", "7", "8", "9" };
+    var ext_workspaces: [num_workspaces]*c.wlr_ext_workspace_handle_v1 = undefined;
+    for (0..num_workspaces) |wi| {
+        const h = c.wlr_ext_workspace_handle_v1_create(
+            ext_workspace_mgr,
+            ws_names[wi],
+            c.EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ACTIVATE,
+        ) orelse return error.ExtWorkspaceHandleFailed;
+        c.wlr_ext_workspace_handle_v1_set_name(h, ws_names[wi]);
+        c.wlr_ext_workspace_handle_v1_set_group(h, ext_workspace_group);
+        var coord: u32 = @intCast(wi);
+        c.wlr_ext_workspace_handle_v1_set_coordinates(h, &coord, 1);
+        h.*.data = @ptrFromInt(wi + 1);
+        ext_workspaces[wi] = h;
+    }
 
     const cursor = c.wlr_cursor_create() orelse return error.CursorCreateFailed;
     c.wlr_cursor_attach_output_layout(cursor, output_layout);
@@ -3019,6 +3358,10 @@ pub fn main() !void {
         .xdg_decoration_mgr = xdg_decoration_mgr,
         .xdg_activation = xdg_activation,
         .layer_shell = layer_shell,
+        .ext_workspace_mgr = ext_workspace_mgr,
+        .ext_workspace_group = ext_workspace_group,
+        .ext_workspaces = ext_workspaces,
+        .foreign_toplevel_mgr = foreign_toplevel_mgr,
         .cursor = cursor,
         .cursor_mgr = cursor_mgr,
         .cursor_shape_mgr = cursor_shape_mgr,
@@ -3040,6 +3383,7 @@ pub fn main() !void {
     }
 
     server.applyWallpaper();
+    server.syncExtWorkspaces();
 
     server.new_output.notify = handleNewOutput;
     c.wl_signal_add(&backend.*.events.new_output, &server.new_output);
@@ -3061,6 +3405,9 @@ pub fn main() !void {
 
     server.request_activate.notify = handleRequestActivate;
     c.wl_signal_add(&xdg_activation.*.events.request_activate, &server.request_activate);
+
+    server.ext_workspace_commit.notify = handleExtWorkspaceCommit;
+    c.wl_signal_add(&ext_workspace_mgr.*.events.commit, &server.ext_workspace_commit);
 
     server.cursor_motion.notify = handleCursorMotion;
     c.wl_signal_add(&cursor.*.events.motion, &server.cursor_motion);
@@ -3120,12 +3467,42 @@ pub fn main() !void {
         });
     }
 
-    // Launch an initial kitty window on startup (more can be tiled with Mod+Enter)
-    spawnUserApp("kitty");
+    // Run autostart commands from config (exec / exec-once); fall back to kitty if none defined
+    if (c.getenv("PORTABLEWM_NO_AUTOSTART") == null) {
+        if (server.config.autostart_count > 0) {
+            for (0..server.config.autostart_count) |ai| {
+                const cmd_slice = server.config.autostart_bufs[ai][0..server.config.autostart_lens[ai]];
+                std.log.info("Autostart [{d}]: {s}", .{ ai + 1, cmd_slice });
+                spawnUserCommand(&.{ "/bin/sh", "-c", server.config.autostartCmdZ(ai) });
+            }
+        } else {
+            spawnUserApp("kitty");
+        }
+    }
 
     c.wl_display_run(wl_display);
 
+    c.wl_list_remove(&server.new_output.link);
+    c.wl_list_remove(&server.new_input.link);
+    c.wl_list_remove(&server.new_xdg_toplevel.link);
+    c.wl_list_remove(&server.new_xdg_popup.link);
+    c.wl_list_remove(&server.new_xdg_decoration.link);
+    c.wl_list_remove(&server.new_layer_surface.link);
+    c.wl_list_remove(&server.request_activate.link);
+    c.wl_list_remove(&server.ext_workspace_commit.link);
+    c.wl_list_remove(&server.cursor_motion.link);
+    c.wl_list_remove(&server.cursor_motion_absolute.link);
+    c.wl_list_remove(&server.cursor_button.link);
+    c.wl_list_remove(&server.cursor_axis.link);
+    c.wl_list_remove(&server.cursor_frame.link);
+    c.wl_list_remove(&server.request_cursor.link);
+    c.wl_list_remove(&server.request_cursor_shape.link);
+    c.wl_list_remove(&server.request_set_selection.link);
+    c.wl_list_remove(&server.request_set_primary_selection.link);
+
     c.wl_display_destroy_clients(wl_display);
+    for (server.ghosts.items) |g| g.deinit();
+    server.ghosts.clearRetainingCapacity();
     c.wlr_scene_node_destroy(&scene.*.tree.node);
     c.wlr_xcursor_manager_destroy(cursor_mgr);
     c.wlr_cursor_destroy(cursor);
