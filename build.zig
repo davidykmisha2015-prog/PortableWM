@@ -3,6 +3,10 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const leak_check = b.option(bool, "leak-check", "Use Zig DebugAllocator and report leaks on exit") orelse false;
+
+    const build_opts = b.addOptions();
+    build_opts.addOption(bool, "leak_check", leak_check);
 
     // Generate protocol headers required by wlroots-0.20
     const xdg_scanner = b.addSystemCommand(&.{
@@ -53,6 +57,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "c", .module = c_headers.createModule() },
+            .{ .name = "build_options", .module = build_opts.createModule() },
         },
     });
     root_mod.addCSourceFile(.{
@@ -61,6 +66,10 @@ pub fn build(b: *std.Build) void {
     });
     root_mod.addCSourceFile(.{
         .file = b.path("src/lock.c"),
+        .flags = &.{"-O2"},
+    });
+    root_mod.addCSourceFile(.{
+        .file = b.path("src/dmabuf_sync.c"),
         .flags = &.{"-O2"},
     });
     root_mod.linkSystemLibrary("scenefx-0.5", .{});

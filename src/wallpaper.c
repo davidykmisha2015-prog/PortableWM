@@ -72,8 +72,9 @@ static bool load_jpeg(const char *path, uint8_t **out_data, int *out_w, int *out
 
     struct jpeg_decompress_struct cinfo;
     struct jpeg_err_ctx jerr;
-    uint8_t *dst = NULL;
-    JSAMPROW row = NULL;
+    memset(&cinfo, 0, sizeof(cinfo));
+    uint8_t *volatile dst = NULL;
+    JSAMPROW volatile row = NULL;
 
     cinfo.err = jpeg_std_error(&jerr.pub);
     jerr.pub.error_exit = jpeg_err_exit;
@@ -93,6 +94,11 @@ static bool load_jpeg(const char *path, uint8_t **out_data, int *out_w, int *out
 
     int w = (int)cinfo.output_width;
     int h = (int)cinfo.output_height;
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        return false;
+    }
     size_t dst_stride = (size_t)w * 4;
 
     dst = malloc(dst_stride * (size_t)h);
@@ -107,12 +113,13 @@ static bool load_jpeg(const char *path, uint8_t **out_data, int *out_w, int *out
 
     while (cinfo.output_scanline < cinfo.output_height) {
         int y = (int)cinfo.output_scanline;
-        jpeg_read_scanlines(&cinfo, &row, 1);
+        JSAMPROW row_ptr = row;
+        jpeg_read_scanlines(&cinfo, &row_ptr, 1);
         uint8_t *drow = dst + (size_t)y * dst_stride;
         for (int x = 0; x < w; x++) {
-            drow[x * 4 + 0] = row[x * 3 + 2]; // B
-            drow[x * 4 + 1] = row[x * 3 + 1]; // G
-            drow[x * 4 + 2] = row[x * 3 + 0]; // R
+            drow[x * 4 + 0] = row_ptr[x * 3 + 2]; // B
+            drow[x * 4 + 1] = row_ptr[x * 3 + 1]; // G
+            drow[x * 4 + 2] = row_ptr[x * 3 + 0]; // R
             drow[x * 4 + 3] = 0xFF;
         }
     }

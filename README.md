@@ -22,19 +22,25 @@ PortableWM is built around three simple ideas:
 ## Features
 
 - **Tiling & Window Management:**
-  - `dwindle` (default) — aspect-ratio BSP spiral tiling
-  - `i3` — binary split tree with manual horizontal/vertical splits (`Mod+H`, `Mod+S`) and split flipping (`Mod+E`)
+  - `dwindle` (default) — cursor-aware aspect-ratio BSP spiral tiling
+  - `i3` — cursor-aware binary split tree with manual horizontal/vertical splits (`Mod+H`, `Mod+S`) and split flipping (`Mod+E`)
+  - Focus-follows-mouse + directional focus (`Mod+Left/Right/Up/Down`) with cursor warp
   - 9 independent workspaces (`Mod+1..9` to switch, `Mod+Shift+1..9` to move windows)
   - Live layout switching (`Mod+L`), floating windows (`Mod+V`, `Mod+LMB` drag, `Mod+RMB` resize), and fullscreen (`Mod+F`)
+- **Input & Configuration:**
+  - Configurable XKB keyboard layouts (`kb_layout`, `kb_variant`, `kb_options`, `next_layout`) with live hot-reload (`Mod+R`)
+  - Fully customizable, layout-independent keybindings (`bind = MODS+KEY, ACTION [, ARG]`)
 - **Visuals & Animations (`scenefx 0.5`):**
   - GPU anti-aliased rounded window corners and hollow rounded borders (transparent terminals stay clean)
-  - Cubic Bézier zoom-in, zoom-out, tile glide, and fade animations with configurable durations
+  - Cubic Bézier zoom-in, zoom-out, tile glide, fade animations, and Rofi Alpha-In / Alpha-Out layer fades
 - **Built-in Essentials:**
   - In-process wallpaper renderer (PNG, JPEG, WebP via `libpng`, `libjpeg`, `libwebp`) with GPU aspect-fill (`cover`) scaling
   - Built-in **PAM lockscreen** (`Mod+X`) with full input isolation
-- **Wayland Ecosystem:**
+- **Wayland Ecosystem & Rendering:**
+  - Explicit Sync (`wp-linux-drm-syncobj-v1`) + implicit DMA-BUF sync bridge for flicker-free NVIDIA & Vulkan browser rendering
+  - Screenshots & clipboard protocols: `wlr-screencopy-v1`, `wlr-export-dmabuf-v1`, `wlr-data-control-v1`, `ext-data-control-v1` (`grim`, `slurp`, `wl-copy`, `cliphist`)
   - `wlr-layer-shell-v1`, `ext-workspace-v1`, and `wlr-foreign-toplevel-management-v1` (exclusive zones, clickable workspaces, and open-window taskbar for **Waybar**, **Rofi**, **Wofi**, **Dunst**)
-  - `xdg-shell` v6, `xdg-decoration-v1` (SSD), `xdg-activation-v1`, `xdg-output-v1`, `wp-cursor-shape-v1`, `wp-viewporter`, `wp-fractional-scale-v1`, `primary-selection-v1`
+  - `xdg-shell` v6, `xdg-decoration-v1` (SSD), `xdg-activation-v1`, `xdg-output-v1`, `wp-cursor-shape-v1`, `wp-viewporter`, `wp-fractional-scale-v1`, `wp-alpha-modifier-v1`, `primary-selection-v1`
   - Auto-selects maximum monitor refresh rate (`refresh_rate = max`) + optional VRR (`adaptive_sync`) on bare metal
   - Live config hot-reload (`Mod+R`) and bare-metal VT switching (`Ctrl+Alt+F1..F12`)
 
@@ -54,9 +60,9 @@ cd PortableWM/packaging/arch
 makepkg -si
 ```
 
-Optional apps used by default shortcuts / status bar:
+Optional apps used by default shortcuts / status bar / screenshots:
 ```bash
-sudo pacman -S --needed kitty rofi wofi waybar dunst
+sudo pacman -S --needed kitty rofi wofi waybar dunst grim slurp wl-clipboard
 ```
 
 **Running after `PKGBUILD` install:**
@@ -103,7 +109,7 @@ zig version && pkg-config --modversion wlroots-0.20 scenefx-0.5
 #### 2. Clone & Build
 
 ```bash
-git clone https://github.com/<your-username>/PortableWM.git
+git clone https://github.com/davidykmisha2015-prog/PortableWM.git
 cd PortableWM
 zig build -Doptimize=ReleaseSafe
 ```
@@ -151,7 +157,7 @@ PortableWM/
 ├── packaging/
 │   └── arch/
 │       └── PKGBUILD      # Official Arch Linux package build script
-├── src/                  # Zig compositor + C helpers (wallpaper decoder, PAM lock)
+├── src/                  # Zig compositor + C helpers (wallpaper decoder, PAM lock, DMA-BUF sync)
 ├── state/                # Isolated XDG_STATE_HOME, cache, and session log
 ├── build.zig             # Zig 0.17 build configuration
 ├── run.sh                # Launcher (auto-detects portable folder vs /opt/portablewm install)
@@ -171,6 +177,7 @@ Default `Mod` is **`Super`** (or **`Alt`** when started with `PORTABLEWM_MOD=alt
 | `Mod + Space` | Open launcher (`wofi --show drun`) |
 | `Mod + Q` | Close focused window |
 | `Mod + J` / `Mod + K` / `Mod + Tab` | Cycle window focus |
+| `Mod + Left / Right / Up / Down` | Focus nearest window in direction |
 | `Mod + 1..9` | Switch to workspace 1–9 |
 | `Mod + Shift + 1..9` | Move focused window to workspace 1–9 |
 | `Mod + V` | Toggle floating mode |
@@ -180,6 +187,7 @@ Default `Mod` is **`Super`** (or **`Alt`** when started with `PORTABLEWM_MOD=alt
 | `Mod + L` | Switch layout (`dwindle` ↔ `i3`) |
 | `Mod + H` / `Mod + S` | (`i3`) Set next split horizontal / vertical |
 | `Mod + E` | (`i3`) Flip split direction of active container |
+| `Mod + Shift + S` | Area screenshot to clipboard (`grim` + `slurp` + `wl-copy`) |
 | `Mod + R` | Hot-reload `config/portablewm.conf` |
 | `Mod + X` | Lock screen (unlock with your Linux password via PAM) |
 | `Mod + Escape` | Exit PortableWM |
@@ -206,7 +214,7 @@ wallpaper = assets/wallpaper.png
 background_color = #1c1f26
 
 # Animations (durations in ms; 0 to disable)
-fade_duration_ms = 90
+fade_duration_ms = 180
 zoom_animation = on
 zoom_duration_ms = 340
 zoom_ratio = 0.72
@@ -214,6 +222,18 @@ zoom_ratio = 0.72
 # Monitor refresh rate on bare metal: "max" or target Hz (e.g. 165, 120, 60)
 refresh_rate = max
 adaptive_sync = off
+
+# Keyboard layouts (XKB) — reload live with Mod+R
+kb_layout = us
+# kb_layout = us,ua
+# kb_options = grp:alt_shift_toggle
+# kb_variant =
+
+# Keybindings: bind = MODS+KEY, ACTION [, ARG]
+bind = Mod+Return, exec, kitty
+bind = Mod+D, exec, rofi -show drun
+bind = Mod+Shift+S, exec, grim -g "$(slurp)" - | wl-copy
+# bind = Mod+Shift+Space, next_layout
 
 # Autostart programs on startup (supports "exec = ..." or "exec-once = ...")
 exec = kitty
@@ -226,6 +246,6 @@ exec = kitty
 
 ## Roadmap
 
-- Configurable `terminal` / `launcher` / custom keybinds in `portablewm.conf`
 - Optional `wlr_xwayland` support for legacy X11 applications (e.g. Steam)
+- Multi-monitor workspace management and per-output configuration
 - Optional self-contained `lib/` bundling for cross-distro USB portability

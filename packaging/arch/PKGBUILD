@@ -1,10 +1,10 @@
 # Maintainer: PortableWM Contributors
 pkgname=portablewm
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Experimental portable Wayland tiling compositor (Zig + wlroots + scenefx)"
 arch=('x86_64' 'aarch64')
-url="https://github.com/your-username/PortableWM"
+url="https://github.com/davidykmisha2015-prog/PortableWM"
 license=('MIT')
 depends=(
     'bash'
@@ -29,6 +29,9 @@ optdepends=(
     'wofi: application launcher (Mod+Space)'
     'waybar: status bar via wlr-layer-shell-v1'
     'dunst: notification daemon'
+    'grim: Wayland screenshots (Mod+Shift+S)'
+    'slurp: screen region selector for grim'
+    'wl-clipboard: clipboard copy/paste utilities (wl-copy/wl-paste)'
 )
 source=()
 

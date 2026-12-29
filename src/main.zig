@@ -1,11 +1,56 @@
 const std = @import("std");
 const c = @import("c");
+const build_options = @import("build_options");
 
-const allocator = std.heap.c_allocator;
+var debug_gpa: if (build_options.leak_check) std.heap.DebugAllocator(.{}) else void =
+    if (build_options.leak_check) .init else {};
+const allocator: std.mem.Allocator = if (build_options.leak_check) debug_gpa.allocator() else std.heap.c_allocator;
 const num_workspaces: usize = 9;
 
 const LayoutMode = enum { dwindle, i3 };
 const SplitDir = enum { horizontal, vertical };
+const FocusDir = enum { left, right, up, down };
+
+const BindAction = enum {
+    exec,
+    close,
+    fullscreen,
+    floating,
+    toggle_layout,
+    split_h,
+    split_v,
+    toggle_split,
+    focus_next,
+    focus_prev,
+    focus_left,
+    focus_right,
+    focus_up,
+    focus_down,
+    workspace,
+    move_to_workspace,
+    next_layout,
+    lock,
+    reload,
+    exit,
+};
+
+const Keybind = struct {
+    uses_mod: bool = false,
+    fixed_mods: u32 = 0,
+    sym: c.xkb_keysym_t = c.XKB_KEY_NoSymbol,
+    action: BindAction = .close,
+    ws_index: usize = 0,
+    arg_buf: [256]u8 = @splat(0),
+    arg_len: usize = 0,
+
+    fn effectiveMods(self: *const Keybind, mod_mask: u32) u32 {
+        return self.fixed_mods | (if (self.uses_mod) mod_mask else 0);
+    }
+
+    fn argZ(self: *const Keybind) [*:0]const u8 {
+        return @ptrCast(&self.arg_buf);
+    }
+};
 
 const SplitNode = struct {
     parent: ?*SplitNode = null,
@@ -20,6 +65,8 @@ const SplitNode = struct {
 };
 
 const Config = struct {
+    const max_binds = 96;
+
     layout: LayoutMode = .dwindle,
     gap: i32 = 12,
     border_width: i32 = 2,
@@ -33,11 +80,34 @@ const Config = struct {
     zoom_ratio: f32 = 0.72,
     refresh_rate_hz: i32 = 0, // 0 = auto max refresh at native resolution
     adaptive_sync: bool = false,
+    kb_layout_buf: [128]u8 = @splat(0),
+    kb_layout_len: usize = 0,
+    kb_variant_buf: [128]u8 = @splat(0),
+    kb_variant_len: usize = 0,
+    kb_options_buf: [256]u8 = @splat(0),
+    kb_options_len: usize = 0,
     wallpaper_buf: [1024]u8 = undefined,
     wallpaper_len: usize = 0,
     autostart_bufs: [32][512]u8 = undefined,
     autostart_lens: [32]usize = @splat(0),
     autostart_count: usize = 0,
+    binds: [max_binds]Keybind = undefined,
+    bind_count: usize = 0,
+
+    fn kbLayoutZ(self: *const Config) ?[*:0]const u8 {
+        if (self.kb_layout_len == 0) return null;
+        return @ptrCast(&self.kb_layout_buf);
+    }
+
+    fn kbVariantZ(self: *const Config) ?[*:0]const u8 {
+        if (self.kb_variant_len == 0) return null;
+        return @ptrCast(&self.kb_variant_buf);
+    }
+
+    fn kbOptionsZ(self: *const Config) ?[*:0]const u8 {
+        if (self.kb_options_len == 0) return null;
+        return @ptrCast(&self.kb_options_buf);
+    }
 
     fn wallpaperPath(self: *const Config) ?[]const u8 {
         if (self.wallpaper_len == 0) return null;
@@ -161,6 +231,194 @@ fn parseHexColor(raw: []const u8) ?[4]f32 {
     };
 }
 
+fn parseKeysym(raw_name: []const u8) ?c.xkb_keysym_t {
+    const trimmed = std.mem.trim(u8, raw_name, " \t");
+    if (trimmed.len == 0) return null;
+
+    const mapped: []const u8 = if (std.ascii.eqlIgnoreCase(trimmed, "enter"))
+        "Return"
+    else if (std.ascii.eqlIgnoreCase(trimmed, "esc"))
+        "Escape"
+    else if (std.ascii.eqlIgnoreCase(trimmed, "bs"))
+        "BackSpace"
+    else if (std.ascii.eqlIgnoreCase(trimmed, "del"))
+        "Delete"
+    else if (std.ascii.eqlIgnoreCase(trimmed, "equals"))
+        "equal"
+    else
+        trimmed;
+
+    if (mapped.len >= 64) return null;
+    var buf: [64]u8 = undefined;
+    @memcpy(buf[0..mapped.len], mapped);
+    buf[mapped.len] = 0;
+
+    const sym = c.xkb_keysym_from_name(@ptrCast(&buf), c.XKB_KEYSYM_CASE_INSENSITIVE);
+    if (sym == c.XKB_KEY_NoSymbol) return null;
+    return c.xkb_keysym_to_lower(sym);
+}
+
+fn parseBindAction(raw: []const u8) ?BindAction {
+    if (std.ascii.eqlIgnoreCase(raw, "exec")) return .exec;
+    if (std.ascii.eqlIgnoreCase(raw, "close") or std.ascii.eqlIgnoreCase(raw, "kill")) return .close;
+    if (std.ascii.eqlIgnoreCase(raw, "fullscreen")) return .fullscreen;
+    if (std.ascii.eqlIgnoreCase(raw, "floating") or std.ascii.eqlIgnoreCase(raw, "toggle_floating")) return .floating;
+    if (std.ascii.eqlIgnoreCase(raw, "toggle_layout")) return .toggle_layout;
+    if (std.ascii.eqlIgnoreCase(raw, "split_h")) return .split_h;
+    if (std.ascii.eqlIgnoreCase(raw, "split_v")) return .split_v;
+    if (std.ascii.eqlIgnoreCase(raw, "toggle_split")) return .toggle_split;
+    if (std.ascii.eqlIgnoreCase(raw, "focus_next")) return .focus_next;
+    if (std.ascii.eqlIgnoreCase(raw, "focus_prev")) return .focus_prev;
+    if (std.ascii.eqlIgnoreCase(raw, "focus_left")) return .focus_left;
+    if (std.ascii.eqlIgnoreCase(raw, "focus_right")) return .focus_right;
+    if (std.ascii.eqlIgnoreCase(raw, "focus_up")) return .focus_up;
+    if (std.ascii.eqlIgnoreCase(raw, "focus_down")) return .focus_down;
+    if (std.ascii.eqlIgnoreCase(raw, "workspace")) return .workspace;
+    if (std.ascii.eqlIgnoreCase(raw, "move_to_workspace")) return .move_to_workspace;
+    if (std.ascii.eqlIgnoreCase(raw, "next_layout") or std.ascii.eqlIgnoreCase(raw, "switch_layout")) return .next_layout;
+    if (std.ascii.eqlIgnoreCase(raw, "lock")) return .lock;
+    if (std.ascii.eqlIgnoreCase(raw, "reload")) return .reload;
+    if (std.ascii.eqlIgnoreCase(raw, "exit") or std.ascii.eqlIgnoreCase(raw, "quit")) return .exit;
+    return null;
+}
+
+fn parseBindLine(val: []const u8) ?Keybind {
+    const comma1 = std.mem.indexOfScalar(u8, val, ',') orelse {
+        std.log.warn("Invalid bind (missing comma): '{s}'", .{val});
+        return null;
+    };
+    const combo_str = std.mem.trim(u8, val[0..comma1], " \t");
+    const rest = std.mem.trim(u8, val[comma1 + 1 ..], " \t");
+
+    var action_str = rest;
+    var arg_str: []const u8 = "";
+    if (std.mem.indexOfScalar(u8, rest, ',')) |comma2| {
+        action_str = std.mem.trim(u8, rest[0..comma2], " \t");
+        arg_str = std.mem.trim(u8, rest[comma2 + 1 ..], " \t");
+    }
+
+    const action = parseBindAction(action_str) orelse {
+        std.log.warn("Unknown bind action '{s}' in '{s}'", .{ action_str, val });
+        return null;
+    };
+
+    var bind = Keybind{ .action = action };
+
+    var parts_buf: [8][]const u8 = undefined;
+    var parts_len: usize = 0;
+    var it = std.mem.splitScalar(u8, combo_str, '+');
+    while (it.next()) |raw_tok| {
+        const tok = std.mem.trim(u8, raw_tok, " \t");
+        if (tok.len == 0) continue;
+        if (parts_len >= parts_buf.len) {
+            std.log.warn("Too many key tokens in bind: '{s}'", .{val});
+            return null;
+        }
+        parts_buf[parts_len] = tok;
+        parts_len += 1;
+    }
+    if (parts_len == 0) {
+        std.log.warn("Empty key combo in bind: '{s}'", .{val});
+        return null;
+    }
+
+    for (parts_buf[0 .. parts_len - 1]) |mod_tok| {
+        if (std.ascii.eqlIgnoreCase(mod_tok, "mod")) {
+            bind.uses_mod = true;
+        } else if (std.ascii.eqlIgnoreCase(mod_tok, "super") or
+            std.ascii.eqlIgnoreCase(mod_tok, "logo") or
+            std.ascii.eqlIgnoreCase(mod_tok, "win") or
+            std.ascii.eqlIgnoreCase(mod_tok, "meta") or
+            std.ascii.eqlIgnoreCase(mod_tok, "mod4"))
+        {
+            bind.fixed_mods |= c.WLR_MODIFIER_LOGO;
+        } else if (std.ascii.eqlIgnoreCase(mod_tok, "alt") or std.ascii.eqlIgnoreCase(mod_tok, "mod1")) {
+            bind.fixed_mods |= c.WLR_MODIFIER_ALT;
+        } else if (std.ascii.eqlIgnoreCase(mod_tok, "ctrl") or std.ascii.eqlIgnoreCase(mod_tok, "control")) {
+            bind.fixed_mods |= c.WLR_MODIFIER_CTRL;
+        } else if (std.ascii.eqlIgnoreCase(mod_tok, "shift")) {
+            bind.fixed_mods |= c.WLR_MODIFIER_SHIFT;
+        } else if (std.ascii.eqlIgnoreCase(mod_tok, "none")) {
+            // Explicit no-modifier prefix
+        } else {
+            std.log.warn("Unknown modifier '{s}' in bind: '{s}'", .{ mod_tok, val });
+            return null;
+        }
+    }
+
+    const key_tok = parts_buf[parts_len - 1];
+    bind.sym = parseKeysym(key_tok) orelse {
+        std.log.warn("Unknown key '{s}' in bind: '{s}'", .{ key_tok, val });
+        return null;
+    };
+
+    switch (action) {
+        .exec => {
+            if (arg_str.len == 0 or arg_str.len >= bind.arg_buf.len) {
+                std.log.warn("Invalid exec command in bind: '{s}'", .{val});
+                return null;
+            }
+            @memcpy(bind.arg_buf[0..arg_str.len], arg_str);
+            bind.arg_buf[arg_str.len] = 0;
+            bind.arg_len = arg_str.len;
+        },
+        .workspace, .move_to_workspace => {
+            const ws_num = std.fmt.parseInt(usize, arg_str, 10) catch {
+                std.log.warn("Invalid workspace number '{s}' in bind: '{s}'", .{ arg_str, val });
+                return null;
+            };
+            if (ws_num < 1 or ws_num > num_workspaces) {
+                std.log.warn("Workspace out of range (1..{d}) in bind: '{s}'", .{ num_workspaces, val });
+                return null;
+            }
+            bind.ws_index = ws_num - 1;
+        },
+        else => {},
+    }
+
+    return bind;
+}
+
+fn addDefaultBind(cfg: *Config, uses_mod: bool, fixed_mods: u32, sym: c.xkb_keysym_t, action: BindAction, arg: []const u8) void {
+    if (cfg.bind_count >= Config.max_binds) return;
+    var b = Keybind{
+        .uses_mod = uses_mod,
+        .fixed_mods = fixed_mods,
+        .sym = c.xkb_keysym_to_lower(sym),
+        .action = action,
+    };
+    if (arg.len > 0 and arg.len < b.arg_buf.len) {
+        @memcpy(b.arg_buf[0..arg.len], arg);
+        b.arg_buf[arg.len] = 0;
+        b.arg_len = arg.len;
+    }
+    cfg.binds[cfg.bind_count] = b;
+    cfg.bind_count += 1;
+}
+
+fn populateDefaultBinds(cfg: *Config) void {
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_Return, .exec, "kitty");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_d, .exec, "rofi -show drun");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_space, .exec, "wofi --show drun");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_f, .fullscreen, "");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_l, .toggle_layout, "");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_h, .split_h, "");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_s, .split_v, "");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_e, .toggle_split, "");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_q, .close, "");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_v, .floating, "");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_x, .lock, "");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_j, .focus_next, "");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_Tab, .focus_next, "");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_k, .focus_prev, "");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_Left, .focus_left, "");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_Right, .focus_right, "");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_Up, .focus_up, "");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_Down, .focus_down, "");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_r, .reload, "");
+    addDefaultBind(cfg, true, 0, c.XKB_KEY_Escape, .exit, "");
+}
+
 fn loadConfig() Config {
     var cfg = Config{};
 
@@ -169,21 +427,29 @@ fn loadConfig() Config {
         if (c.getenv("XDG_CONFIG_HOME")) |dir_ptr| {
             const dir = std.mem.span(dir_ptr);
             if (dir.len > 0) {
-                const s = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/portablewm.conf", .{dir}) catch return cfg;
+                const s = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/portablewm.conf", .{dir}) catch {
+                    populateDefaultBinds(&cfg);
+                    return cfg;
+                };
                 break :blk s.len;
             }
         }
         if (c.getenv("HOME")) |home_ptr| {
             const home = std.mem.span(home_ptr);
-            const s = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/.config/portablewm.conf", .{home}) catch return cfg;
+            const s = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/.config/portablewm.conf", .{home}) catch {
+                populateDefaultBinds(&cfg);
+                return cfg;
+            };
             break :blk s.len;
         }
+        populateDefaultBinds(&cfg);
         return cfg;
     };
     path_buf[path_len] = 0;
 
     const fp = c.fopen(@ptrCast(&path_buf), "r") orelse {
         std.log.info("Config not found at {s}, using defaults", .{path_buf[0..path_len]});
+        populateDefaultBinds(&cfg);
         return cfg;
     };
     defer _ = c.fclose(fp);
@@ -254,6 +520,24 @@ fn loadConfig() Config {
             cfg.adaptive_sync = std.mem.eql(u8, val, "on") or
                 std.mem.eql(u8, val, "true") or
                 std.mem.eql(u8, val, "1");
+        } else if (std.mem.eql(u8, key, "kb_layout") or std.mem.eql(u8, key, "xkb_layout")) {
+            if (val.len < cfg.kb_layout_buf.len) {
+                @memcpy(cfg.kb_layout_buf[0..val.len], val);
+                cfg.kb_layout_buf[val.len] = 0;
+                cfg.kb_layout_len = val.len;
+            }
+        } else if (std.mem.eql(u8, key, "kb_variant") or std.mem.eql(u8, key, "xkb_variant")) {
+            if (val.len < cfg.kb_variant_buf.len) {
+                @memcpy(cfg.kb_variant_buf[0..val.len], val);
+                cfg.kb_variant_buf[val.len] = 0;
+                cfg.kb_variant_len = val.len;
+            }
+        } else if (std.mem.eql(u8, key, "kb_options") or std.mem.eql(u8, key, "xkb_options")) {
+            if (val.len < cfg.kb_options_buf.len) {
+                @memcpy(cfg.kb_options_buf[0..val.len], val);
+                cfg.kb_options_buf[val.len] = 0;
+                cfg.kb_options_len = val.len;
+            }
         } else if (std.mem.eql(u8, key, "border_color_active")) {
             if (parseHexColor(val)) |col| cfg.border_color_active = col;
         } else if (std.mem.eql(u8, key, "border_color_inactive")) {
@@ -275,10 +559,21 @@ fn loadConfig() Config {
                 cfg.autostart_lens[idx] = val.len;
                 cfg.autostart_count += 1;
             }
+        } else if (std.mem.eql(u8, key, "bind")) {
+            if (cfg.bind_count < Config.max_binds) {
+                if (parseBindLine(val)) |b| {
+                    cfg.binds[cfg.bind_count] = b;
+                    cfg.bind_count += 1;
+                }
+            }
         }
     }
 
-    std.log.info("Loaded config {s}: layout={s}, gap={d}, border_width={d}, radius={d}, fade={d}ms, zoom={} ({d}ms), refresh_hz={d}, vrr={}, autostart={d}", .{
+    if (cfg.bind_count == 0) {
+        populateDefaultBinds(&cfg);
+    }
+
+    std.log.info("Loaded config {s}: layout={s}, gap={d}, border_width={d}, radius={d}, fade={d}ms, zoom={} ({d}ms), refresh_hz={d}, vrr={}, kb_layout='{s}', kb_options='{s}', binds={d}, autostart={d}", .{
         path_buf[0..path_len],
         @tagName(cfg.layout),
         cfg.gap,
@@ -289,6 +584,9 @@ fn loadConfig() Config {
         cfg.zoom_duration_ms,
         cfg.refresh_rate_hz,
         cfg.adaptive_sync,
+        if (cfg.kb_layout_len > 0) cfg.kb_layout_buf[0..cfg.kb_layout_len] else "default",
+        if (cfg.kb_options_len > 0) cfg.kb_options_buf[0..cfg.kb_options_len] else "none",
+        cfg.bind_count,
         cfg.autostart_count,
     });
     return cfg;
@@ -497,6 +795,62 @@ fn snapshotBufferCb(src_buf: [*c]c.wlr_scene_buffer, _: c_int, _: c_int, user_da
     }) catch {};
 }
 
+const LayerFadeOut = struct {
+    tree: *c.wlr_scene_tree,
+    bufs: std.ArrayList(*c.wlr_scene_buffer) = .empty,
+    start_ms: i64,
+    duration_ms: i32,
+    start_opacity: f32,
+
+    fn deinit(self: *LayerFadeOut) void {
+        self.bufs.deinit(allocator);
+        c.wlr_scene_node_destroy(&self.tree.node);
+        allocator.destroy(self);
+    }
+};
+
+fn snapshotLayerBufferCb(src_buf: [*c]c.wlr_scene_buffer, _: c_int, _: c_int, user_data: ?*anyopaque) callconv(.c) void {
+    if (src_buf.*.buffer == null) return;
+    const fade: *LayerFadeOut = @ptrCast(@alignCast(user_data.?));
+    var lx: c_int = 0;
+    var ly: c_int = 0;
+    if (!c.wlr_scene_node_coords(&src_buf.*.node, &lx, &ly)) return;
+    const dst_buf: *c.wlr_scene_buffer = c.wlr_scene_buffer_create(fade.tree, src_buf.*.buffer) orelse return;
+    c.wlr_scene_node_set_position(&dst_buf.node, lx, ly);
+    c.wlr_scene_buffer_set_transform(dst_buf, src_buf.*.transform);
+    if (src_buf.*.src_box.width > 0 and src_buf.*.src_box.height > 0) {
+        c.wlr_scene_buffer_set_source_box(dst_buf, &src_buf.*.src_box);
+    }
+    var orig_w: i32 = src_buf.*.dst_width;
+    var orig_h: i32 = src_buf.*.dst_height;
+    if (orig_w <= 0 or orig_h <= 0) {
+        if (c.wlr_scene_surface_try_from_buffer(src_buf)) |surf| {
+            orig_w = surf.*.surface.*.current.width;
+            orig_h = surf.*.surface.*.current.height;
+        } else {
+            orig_w = src_buf.*.buffer.*.width;
+            orig_h = src_buf.*.buffer.*.height;
+        }
+    }
+    if (orig_w > 0 and orig_h > 0) {
+        c.wlr_scene_buffer_set_dest_size(dst_buf, orig_w, orig_h);
+    }
+    c.wlr_scene_buffer_set_opacity(dst_buf, fade.start_opacity);
+    c.wlr_scene_buffer_set_corner_radii(dst_buf, src_buf.*.corners);
+    fade.bufs.append(allocator, dst_buf) catch {};
+}
+
+fn isRofiNamespace(ns_ptr: [*c]const u8) bool {
+    if (ns_ptr == null) return false;
+    const ns = std.mem.span(ns_ptr);
+    if (ns.len < 4) return false;
+    var i: usize = 0;
+    while (i + 4 <= ns.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(ns[i .. i + 4], "rofi")) return true;
+    }
+    return false;
+}
+
 const GrabMode = enum { none, move, resize };
 
 const GrabState = struct {
@@ -675,9 +1029,11 @@ const Server = struct {
     toplevels: std.ArrayList(*Toplevel) = .empty,
     layer_surfaces: std.ArrayList(*LayerSurface) = .empty,
     ghosts: std.ArrayList(*GhostFade) = .empty,
+    layer_fades: std.ArrayList(*LayerFadeOut) = .empty,
     focused: ?*Toplevel = null,
+    last_hover_toplevel: ?*Toplevel = null,
     focused_layer: ?*c.wlr_layer_surface_v1 = null,
-    keyboards: usize = 0,
+    keyboards: std.ArrayList(*Keyboard) = .empty,
     mod_mask: u32 = c.WLR_MODIFIER_LOGO,
 
     grab: GrabState = .{},
@@ -896,10 +1252,13 @@ const Server = struct {
                 self.focused_layer = null;
                 const prev = self.focused;
                 self.focused = null;
-                self.focusToplevel(prev orelse if (self.toplevels.items.len > 0)
-                    self.toplevels.items[self.toplevels.items.len - 1]
-                else
-                    null);
+                const next_focus = blk: {
+                    if (prev) |p| {
+                        if (p.mapped and p.workspace == self.active_ws) break :blk p;
+                    }
+                    break :blk self.lastToplevelOnWorkspace(self.active_ws);
+                };
+                self.focusToplevel(next_focus);
             }
         }
     }
@@ -947,6 +1306,14 @@ const Server = struct {
 
         const anchor = blk: {
             if (ws == self.active_ws) {
+                var hover_surf: ?*c.wlr_surface = null;
+                var hsx: f64 = 0;
+                var hsy: f64 = 0;
+                if (self.toplevelAt(self.cursor.x, self.cursor.y, &hover_surf, &hsx, &hsy)) |ht| {
+                    if (ht.workspace == ws and !ht.floating) {
+                        if (i3FindLeaf(self.i3_roots[ws], ht)) |leaf| break :blk leaf;
+                    }
+                }
                 if (self.focused) |f| {
                     if (i3FindLeaf(self.i3_roots[ws], f)) |leaf| break :blk leaf;
                 }
@@ -957,8 +1324,11 @@ const Server = struct {
         };
 
         const anchor_t = anchor.kind.leaf;
-        const dir: SplitDir = self.i3_next_split orelse
-            if (anchor_t.cur_w >= anchor_t.cur_h) .horizontal else .vertical;
+        const auto_dir: SplitDir = if (anchor_t.cur_w >= anchor_t.cur_h) .horizontal else .vertical;
+        const dir: SplitDir = if (self.layout_mode == .i3)
+            (self.i3_next_split orelse auto_dir)
+        else
+            auto_dir;
         self.i3_next_split = null;
 
         const split_node = allocator.create(SplitNode) catch @panic("OOM");
@@ -1248,18 +1618,14 @@ const Server = struct {
         const gap = self.config.gap;
         const bw = self.config.border_width;
 
-        // Lay out tiled windows on active workspace using active layout (dwindle or i3)
-        switch (self.layout_mode) {
-            .dwindle => self.arrangeDwindle(box, gap, bw),
-            .i3 => {
-                if (self.i3_roots[self.active_ws]) |root| {
-                    const ix = box.x + gap;
-                    const iy = box.y + gap;
-                    const iw = @max(1, box.width - 2 * gap);
-                    const ih = @max(1, box.height - 2 * gap);
-                    i3LayoutNode(root, ix, iy, iw, ih, gap, bw);
-                }
-            },
+        // Lay out tiled windows on active workspace using cursor-anchored BSP tree
+        // (dwindle auto-splits along longer edge; i3 additionally honors Mod+H/S/E split overrides)
+        if (self.i3_roots[self.active_ws]) |root| {
+            const ix = box.x + gap;
+            const iy = box.y + gap;
+            const iw = @max(1, box.width - 2 * gap);
+            const ih = @max(1, box.height - 2 * gap);
+            i3LayoutNode(root, ix, iy, iw, ih, gap, bw);
         }
 
         // Apply fullscreen & floating geometries on active workspace
@@ -1336,7 +1702,11 @@ const Server = struct {
             _ = c.wlr_xdg_toplevel_set_tiled(t.xdg_toplevel, c.WLR_EDGE_NONE);
 
             var box: c.wlr_box = undefined;
-            c.wlr_output_layout_get_box(self.output_layout, null, &box);
+            const cursor_out = c.wlr_output_layout_output_at(self.output_layout, self.cursor.x, self.cursor.y);
+            c.wlr_output_layout_get_box(self.output_layout, cursor_out, &box);
+            if (box.width <= 0 or box.height <= 0) {
+                c.wlr_output_layout_get_box(self.output_layout, null, &box);
+            }
             if (t.float_w <= 0 or t.float_h <= 0) {
                 t.float_w = @max(320, @divTrunc(box.width * 65, 100));
                 t.float_h = @max(240, @divTrunc(box.height * 70, 100));
@@ -1426,6 +1796,55 @@ const Server = struct {
         self.scheduleAllOutputs();
     }
 
+    fn spawnLayerFadeOut(self: *Server, ls: *LayerSurface) void {
+        if (!ls.is_rofi or self.config.fade_duration_ms <= 0 or ls.opacity <= 0.01) return;
+        const parent_tree = self.layerTreeFor(ls.current_layer);
+        const fade_tree: *c.wlr_scene_tree = c.wlr_scene_tree_create(parent_tree) orelse return;
+        const fade = allocator.create(LayerFadeOut) catch {
+            c.wlr_scene_node_destroy(&fade_tree.node);
+            return;
+        };
+        fade.* = .{
+            .tree = fade_tree,
+            .start_ms = nowMs(),
+            .duration_ms = @max(1, @divTrunc(self.config.fade_duration_ms * 85, 100)),
+            .start_opacity = ls.opacity,
+        };
+        c.wlr_scene_node_for_each_buffer(&ls.scene_layer.tree.*.node, snapshotLayerBufferCb, fade);
+        if (fade.bufs.items.len == 0) {
+            fade.deinit();
+            return;
+        }
+        if (c.getenv("PORTABLEWM_DEBUG") != null) {
+            std.log.info("Rofi Alpha-Out started: bufs={d}, dur={d}ms", .{ fade.bufs.items.len, fade.duration_ms });
+        }
+        self.layer_fades.append(allocator, fade) catch {
+            fade.deinit();
+            return;
+        };
+        self.scheduleAllOutputs();
+    }
+
+    fn switchKeyboardLayout(self: *Server) void {
+        for (self.keyboards.items) |kb| {
+            const km = kb.wlr_keyboard.keymap orelse continue;
+            const num_layouts = c.xkb_keymap_num_layouts(km);
+            if (num_layouts <= 1) continue;
+            const next_group: u32 = (kb.wlr_keyboard.modifiers.group + 1) % num_layouts;
+            c.wlr_keyboard_notify_modifiers(
+                kb.wlr_keyboard,
+                kb.wlr_keyboard.modifiers.depressed,
+                kb.wlr_keyboard.modifiers.latched,
+                kb.wlr_keyboard.modifiers.locked,
+                next_group,
+            );
+            const name_ptr = c.xkb_keymap_layout_get_name(km, next_group);
+            if (name_ptr != null) {
+                std.log.info("Keyboard layout -> [{d}] {s}", .{ next_group, std.mem.span(name_ptr) });
+            }
+        }
+    }
+
     fn enterLockscreen(self: *Server) void {
         if (self.lock.locked) return;
         self.finishWorkspaceAnim();
@@ -1480,6 +1899,18 @@ const Server = struct {
         }
         self.lock.applyColors(nowMs());
 
+        // Validate focused_layer in case a layer surface died while locked
+        if (self.focused_layer) |fl| {
+            var still_valid = false;
+            for (self.layer_surfaces.items) |ls| {
+                if (ls.layer_surface == fl and ls.mapped) {
+                    still_valid = true;
+                    break;
+                }
+            }
+            if (!still_valid) self.focused_layer = null;
+        }
+
         const restore = blk: {
             if (self.lock.saved_focus) |sf| {
                 if (sf.mapped and sf.workspace == self.active_ws) break :blk sf;
@@ -1488,9 +1919,12 @@ const Server = struct {
         };
         self.lock.saved_focus = null;
 
-        // Re-apply keyboard focus cleanly
+        // Re-apply keyboard focus cleanly (respecting any active exclusive layer)
         self.focused = null;
-        self.focusToplevel(restore);
+        self.updateLayerFocus();
+        if (self.focused_layer == null) {
+            self.focusToplevel(restore);
+        }
         self.scheduleAllOutputs();
         std.log.info("Session unlocked", .{});
     }
@@ -1539,7 +1973,11 @@ const Server = struct {
         // 1b. Horizontal workspace slide (1:1 crisp pixels with subtle spring settle)
         if (self.ws_anim_active) {
             var box: c.wlr_box = undefined;
-            c.wlr_output_layout_get_box(self.output_layout, null, &box);
+            const cursor_out = c.wlr_output_layout_output_at(self.output_layout, self.cursor.x, self.cursor.y);
+            c.wlr_output_layout_get_box(self.output_layout, cursor_out, &box);
+            if (box.width <= 0 or box.height <= 0) {
+                c.wlr_output_layout_get_box(self.output_layout, null, &box);
+            }
             const dur: f32 = @floatFromInt(@max(1, self.config.zoom_duration_ms));
             const elapsed: f32 = @floatFromInt(@max(0, now - self.ws_anim_start_ms));
             const raw_t = elapsed / dur;
@@ -1607,6 +2045,43 @@ const Server = struct {
             gi += 1;
         }
 
+        // 2b. Rofi Alpha-In & Alpha-Out
+        for (self.layer_surfaces.items) |ls| {
+            if (ls.fade_in_active) {
+                const dur: f32 = @floatFromInt(@max(1, self.config.fade_duration_ms));
+                const elapsed: f32 = @floatFromInt(@max(0, now - ls.fade_start_ms));
+                const raw_t = elapsed / dur;
+                if (raw_t >= 1.0 or self.config.fade_duration_ms <= 0) {
+                    ls.opacity = 1.0;
+                    ls.fade_in_active = false;
+                } else {
+                    ls.opacity = easeOutCubic(raw_t);
+                    any_active = true;
+                }
+                var op = ls.opacity;
+                c.wlr_scene_node_for_each_buffer(&ls.scene_layer.tree.*.node, setBufferOpacityCb, &op);
+            }
+        }
+
+        var lfi: usize = 0;
+        while (lfi < self.layer_fades.items.len) {
+            const lf = self.layer_fades.items[lfi];
+            const dur: f32 = @floatFromInt(@max(1, lf.duration_ms));
+            const elapsed: f32 = @floatFromInt(@max(0, now - lf.start_ms));
+            const raw_t = elapsed / dur;
+            if (raw_t >= 1.0 or lf.duration_ms <= 0) {
+                lf.deinit();
+                _ = self.layer_fades.swapRemove(lfi);
+                continue;
+            }
+            const op = lf.start_opacity * (1.0 - easeOutCubic(raw_t));
+            for (lf.bufs.items) |b| {
+                c.wlr_scene_buffer_set_opacity(b, op);
+            }
+            any_active = true;
+            lfi += 1;
+        }
+
         // 3. Lockscreen fade + wrong-password error border timer
         if (self.lock.anim_active) {
             const dur: f32 = @floatFromInt(@max(1, self.config.fade_duration_ms));
@@ -1640,6 +2115,11 @@ const Server = struct {
         self.config = loadConfig();
         self.layout_mode = self.config.layout;
         self.applyWallpaper();
+        for (self.keyboards.items) |kb| {
+            applyKeyboardKeymap(&self.config, kb.wlr_keyboard);
+            c.wlr_seat_set_keyboard(self.seat, kb.wlr_keyboard);
+            c.wlr_seat_keyboard_notify_modifiers(self.seat, &kb.wlr_keyboard.modifiers);
+        }
         for (self.outputs.items) |out| {
             applyOutputConfig(self, out.wlr_output);
         }
@@ -1693,6 +2173,98 @@ const Server = struct {
             }
         } else {
             c.wlr_seat_keyboard_notify_clear_focus(self.seat);
+        }
+    }
+
+    fn warpCursorToToplevel(self: *Server, t: *Toplevel) void {
+        if (t.cur_w <= 0 or t.cur_h <= 0) return;
+        const tx = @as(f64, @floatFromInt(t.cur_x)) + @as(f64, @floatFromInt(t.cur_w)) * 0.5;
+        const ty = @as(f64, @floatFromInt(t.cur_y)) + @as(f64, @floatFromInt(t.cur_h)) * 0.5;
+        c.wlr_cursor_warp_closest(self.cursor, null, tx, ty);
+        self.last_hover_toplevel = t;
+        var surface: ?*c.wlr_surface = null;
+        var sx: f64 = 0;
+        var sy: f64 = 0;
+        _ = self.toplevelAt(self.cursor.x, self.cursor.y, &surface, &sx, &sy);
+        if (surface) |s| {
+            c.wlr_seat_pointer_notify_enter(self.seat, s, sx, sy);
+        }
+    }
+
+    fn focusDirection(self: *Server, dir: FocusDir) void {
+        if (self.lock.locked) return;
+        const cur = self.focused orelse {
+            if (self.lastToplevelOnWorkspace(self.active_ws)) |fallback| {
+                self.focusToplevel(fallback);
+                self.warpCursorToToplevel(fallback);
+            }
+            return;
+        };
+        if (cur.fullscreen) return;
+
+        const cx = @as(f64, @floatFromInt(cur.cur_x)) + @as(f64, @floatFromInt(cur.cur_w)) * 0.5;
+        const cy = @as(f64, @floatFromInt(cur.cur_y)) + @as(f64, @floatFromInt(cur.cur_h)) * 0.5;
+        const cur_r = cur.cur_x + cur.cur_w;
+        const cur_b = cur.cur_y + cur.cur_h;
+
+        var best_overlap: ?*Toplevel = null;
+        var best_overlap_score: f64 = std.math.inf(f64);
+        var best_any: ?*Toplevel = null;
+        var best_any_score: f64 = std.math.inf(f64);
+
+        for (self.toplevels.items) |cand| {
+            if (!cand.mapped or cand == cur or cand.workspace != self.active_ws) continue;
+
+            const tx = @as(f64, @floatFromInt(cand.cur_x)) + @as(f64, @floatFromInt(cand.cur_w)) * 0.5;
+            const ty = @as(f64, @floatFromInt(cand.cur_y)) + @as(f64, @floatFromInt(cand.cur_h)) * 0.5;
+            const cand_r = cand.cur_x + cand.cur_w;
+            const cand_b = cand.cur_y + cand.cur_h;
+
+            var primary_dist: f64 = 0;
+            var secondary_dist: f64 = 0;
+            var overlaps: bool = false;
+
+            switch (dir) {
+                .left => {
+                    if (tx >= cx - 1.0) continue;
+                    primary_dist = @max(0.0, @as(f64, @floatFromInt(cur.cur_x - cand_r)));
+                    secondary_dist = @abs(ty - cy);
+                    overlaps = (cand.cur_y < cur_b) and (cand_b > cur.cur_y);
+                },
+                .right => {
+                    if (tx <= cx + 1.0) continue;
+                    primary_dist = @max(0.0, @as(f64, @floatFromInt(cand.cur_x - cur_r)));
+                    secondary_dist = @abs(ty - cy);
+                    overlaps = (cand.cur_y < cur_b) and (cand_b > cur.cur_y);
+                },
+                .up => {
+                    if (ty >= cy - 1.0) continue;
+                    primary_dist = @max(0.0, @as(f64, @floatFromInt(cur.cur_y - cand_b)));
+                    secondary_dist = @abs(tx - cx);
+                    overlaps = (cand.cur_x < cur_r) and (cand_r > cur.cur_x);
+                },
+                .down => {
+                    if (ty <= cy + 1.0) continue;
+                    primary_dist = @max(0.0, @as(f64, @floatFromInt(cand.cur_y - cur_b)));
+                    secondary_dist = @abs(tx - cx);
+                    overlaps = (cand.cur_x < cur_r) and (cand_r > cur.cur_x);
+                },
+            }
+
+            const score = primary_dist * 4.0 + secondary_dist;
+            if (overlaps and score < best_overlap_score) {
+                best_overlap = cand;
+                best_overlap_score = score;
+            }
+            if (score < best_any_score) {
+                best_any = cand;
+                best_any_score = score;
+            }
+        }
+
+        if (best_overlap orelse best_any) |target| {
+            self.focusToplevel(target);
+            self.warpCursorToToplevel(target);
         }
     }
 
@@ -1757,15 +2329,27 @@ const Server = struct {
         var surface: ?*c.wlr_surface = null;
         var sx: f64 = 0;
         var sy: f64 = 0;
-        _ = self.toplevelAt(self.cursor.x, self.cursor.y, &surface, &sx, &sy);
+        const hovered = self.toplevelAt(self.cursor.x, self.cursor.y, &surface, &sx, &sy);
 
         if (surface) |s| {
-            if (self.seat.pointer_state.focused_surface != s) {
+            const surface_changed = (self.seat.pointer_state.focused_surface != s);
+            if (surface_changed) {
                 c.wlr_cursor_set_xcursor(self.cursor, self.cursor_mgr, "default");
+            }
+            if (hovered) |t| {
+                if (t.workspace == self.active_ws and t != self.focused and !self.ws_anim_active and
+                    (surface_changed or t != self.last_hover_toplevel))
+                {
+                    self.focusToplevel(t);
+                }
+                self.last_hover_toplevel = t;
+            } else {
+                self.last_hover_toplevel = null;
             }
             c.wlr_seat_pointer_notify_enter(self.seat, s, sx, sy);
             c.wlr_seat_pointer_notify_motion(self.seat, time_msec, sx, sy);
         } else {
+            self.last_hover_toplevel = null;
             c.wlr_cursor_set_xcursor(self.cursor, self.cursor_mgr, "default");
             c.wlr_seat_pointer_clear_focus(self.seat);
         }
@@ -2019,6 +2603,10 @@ const LayerSurface = struct {
     scene_layer: *c.wlr_scene_layer_surface_v1,
     mapped: bool = false,
     current_layer: c.enum_zwlr_layer_shell_v1_layer,
+    is_rofi: bool = false,
+    opacity: f32 = 1.0,
+    fade_in_active: bool = false,
+    fade_start_ms: i64 = 0,
 
     map: c.wl_listener = undefined,
     unmap: c.wl_listener = undefined,
@@ -2036,9 +2624,32 @@ const Decoration = struct {
 const Keyboard = struct {
     server: *Server,
     wlr_keyboard: *c.wlr_keyboard,
+    suppressed_keys: [16]u32 = @splat(0),
+    suppressed_count: usize = 0,
     modifiers: c.wl_listener = undefined,
     key: c.wl_listener = undefined,
     destroy: c.wl_listener = undefined,
+
+    fn suppressKey(self: *Keyboard, keycode: u32) void {
+        for (self.suppressed_keys[0..self.suppressed_count]) |k| {
+            if (k == keycode) return;
+        }
+        if (self.suppressed_count < self.suppressed_keys.len) {
+            self.suppressed_keys[self.suppressed_count] = keycode;
+            self.suppressed_count += 1;
+        }
+    }
+
+    fn consumeSuppressedRelease(self: *Keyboard, keycode: u32) bool {
+        for (self.suppressed_keys[0..self.suppressed_count], 0..) |k, i| {
+            if (k == keycode) {
+                self.suppressed_count -= 1;
+                self.suppressed_keys[i] = self.suppressed_keys[self.suppressed_count];
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 fn restoreXdgVar(name: [*:0]const u8, host_env: [*:0]const u8, home_suffix: []const u8) void {
@@ -2227,6 +2838,34 @@ fn handleNewOutput(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) 
     server.arrangeTiling();
 }
 
+const ImplicitDmabufCtx = struct {
+    fds: [32]c_int = @splat(-1),
+    count: usize = 0,
+};
+
+fn collectImplicitDmabufCb(scene_buf: [*c]c.wlr_scene_buffer, _: c_int, _: c_int, user_data: ?*anyopaque) callconv(.c) void {
+    const ctx: *ImplicitDmabufCtx = @ptrCast(@alignCast(user_data.?));
+    if (ctx.count >= ctx.fds.len) return;
+    const buf = scene_buf.*.buffer orelse return;
+
+    // Only synchronize client surfaces that do NOT already use explicit sync (wp_linux_drm_syncobj_v1)
+    const scene_surf = c.wlr_scene_surface_try_from_buffer(scene_buf) orelse return;
+    if (c.wlr_linux_drm_syncobj_v1_get_surface_state(scene_surf.*.surface)) |st| {
+        if (st.*.acquire_timeline != null) return;
+    }
+
+    var dmabuf: c.wlr_dmabuf_attributes = undefined;
+    if (!c.wlr_buffer_get_dmabuf(buf, &dmabuf)) return;
+    if (dmabuf.n_planes <= 0 or dmabuf.fd[0] < 0) return;
+
+    const fd = dmabuf.fd[0];
+    for (ctx.fds[0..ctx.count]) |existing| {
+        if (existing == fd) return;
+    }
+    ctx.fds[ctx.count] = fd;
+    ctx.count += 1;
+}
+
 fn handleOutputFrame(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
     const output: *Output = @fieldParentPtr("frame", @as(*c.wl_listener, @ptrCast(listener)));
     const server = output.server;
@@ -2241,7 +2880,71 @@ fn handleOutputFrame(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) v
     }
 
     const scene_output = c.wlr_scene_get_scene_output(server.scene, output.wlr_output) orelse return;
-    const committed = c.wlr_scene_output_commit(scene_output, null);
+
+    var committed = true;
+    if (c.wlr_scene_output_needs_frame(scene_output)) {
+        // Bridge implicit-sync DMA-BUFs (e.g. Vulkan clients on NVIDIA that disable linux-drm-syncobj-v1)
+        // with scenefx/NVIDIA EGL so writes finish before sampling and reads finish before buffer reuse.
+        var sync_ctx = ImplicitDmabufCtx{};
+        c.wlr_scene_output_for_each_buffer(scene_output, collectImplicitDmabufCb, &sync_ctx);
+
+        var active_waits: usize = 0;
+        var wait_ok: usize = 0;
+        var wait_err: usize = 0;
+        if (sync_ctx.count > 0) {
+            // Also invalidate partial damage ring when compositing implicit-sync DMA-BUFs
+            // (e.g. Vulkan browsers rotating swapchain buffers with partial damage on NVIDIA).
+            c.wlr_damage_ring_add_whole(&scene_output.*.damage_ring);
+        }
+        for (sync_ctx.fds[0..sync_ctx.count]) |dmabuf_fd| {
+            const rc = c.pwm_dmabuf_wait_read(dmabuf_fd, 16);
+            if (rc == 1) {
+                active_waits += 1;
+                wait_ok += 1;
+            } else if (rc == 0) {
+                wait_ok += 1;
+            } else {
+                wait_err += 1;
+            }
+        }
+
+        var out_state: c.wlr_output_state = undefined;
+        c.wlr_output_state_init(&out_state);
+        defer c.wlr_output_state_finish(&out_state);
+
+        if (c.wlr_scene_output_build_state(scene_output, &out_state, null)) {
+            committed = c.wlr_output_commit_state(output.wlr_output, &out_state);
+            if (committed and sync_ctx.count > 0) {
+                const rel_tl: ?*c.wlr_drm_syncobj_timeline = out_state.wait_timeline orelse out_state.signal_timeline;
+                const rel_pt: u64 = if (out_state.wait_timeline != null) out_state.wait_point else out_state.signal_point;
+                var imported: usize = 0;
+                if (rel_tl) |tl| {
+                    const sync_fd = c.wlr_drm_syncobj_timeline_export_sync_file(tl, rel_pt);
+                    if (sync_fd >= 0) {
+                        defer _ = c.close(sync_fd);
+                        for (sync_ctx.fds[0..sync_ctx.count]) |dmabuf_fd| {
+                            if (c.pwm_dmabuf_import_read_sync(dmabuf_fd, sync_fd)) {
+                                imported += 1;
+                            }
+                        }
+                    }
+                }
+                if (c.getenv("PORTABLEWM_DEBUG") != null) {
+                    std.log.info("Implicit DMA-BUF sync: bufs={d}, ok={d}, waits={d}, err={d}, rel_tl={}, imported={d}", .{
+                        sync_ctx.count,
+                        wait_ok,
+                        active_waits,
+                        wait_err,
+                        rel_tl != null,
+                        imported,
+                    });
+                }
+            }
+        } else {
+            committed = false;
+        }
+    }
+
     if (!output.first_frame_logged) {
         output.first_frame_logged = true;
         std.log.info("first frame commit: ok={} ({d}x{d})", .{
@@ -2381,12 +3084,16 @@ fn handleToplevelCommit(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c
 
 fn handleToplevelMap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
     const toplevel: *Toplevel = @fieldParentPtr("map", @as(*c.wl_listener, @ptrCast(listener)));
+    if (toplevel.mapped) return;
     const server = toplevel.server;
 
     toplevel.mapped = true;
     toplevel.workspace = server.active_ws;
+    c.wlr_scene_node_set_enabled(&toplevel.container.node, true);
     server.toplevels.append(allocator, toplevel) catch @panic("OOM");
-    server.i3Insert(server.active_ws, toplevel);
+    if (!toplevel.floating) {
+        server.i3Insert(server.active_ws, toplevel);
+    }
 
     if (toplevel.fullscreen or toplevel.xdg_toplevel.requested.fullscreen) {
         toplevel.fullscreen = true;
@@ -2440,25 +3147,30 @@ fn handleToplevelMap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) v
 
 fn handleToplevelUnmap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
     const toplevel: *Toplevel = @fieldParentPtr("unmap", @as(*c.wl_listener, @ptrCast(listener)));
+    if (!toplevel.mapped) return;
     const server = toplevel.server;
 
     if (server.grab.toplevel == toplevel) server.grab = .{};
     if (server.lock.saved_focus == toplevel) server.lock.saved_focus = null;
+    if (server.last_hover_toplevel == toplevel) server.last_hover_toplevel = null;
     server.i3Remove(toplevel.workspace, toplevel);
     for (&server.ws_focused) |*wf| {
         if (wf.* == toplevel) wf.* = null;
     }
 
-    // Capture a fade-out snapshot if closing on the visible workspace
+    // Capture a close-swoop snapshot if closing on the visible workspace
     if (toplevel.workspace == server.active_ws) {
         server.spawnGhostFade(toplevel);
     }
 
     toplevel.detachForeignToplevel();
     toplevel.mapped = false;
+    toplevel.has_geometry = false;
     toplevel.fade_in_active = false;
     toplevel.geom_anim_active = false;
+    toplevel.geom_anim_scale = false;
     c.wlr_scene_node_set_enabled(&toplevel.border_rect.node, false);
+    c.wlr_scene_node_set_enabled(&toplevel.container.node, false);
     for (server.toplevels.items, 0..) |item, i| {
         if (item == toplevel) {
             _ = server.toplevels.orderedRemove(i);
@@ -2466,8 +3178,13 @@ fn handleToplevelUnmap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c)
         }
     }
 
-    if (server.focused == toplevel) {
-        server.focusToplevel(server.lastToplevelOnWorkspace(server.active_ws));
+    // Always clear server.focused BEFORE focusToplevel (which may return early if locked or rofi has exclusive focus)
+    const was_focused = (server.focused == toplevel);
+    if (was_focused) {
+        server.focused = null;
+        if (!server.lock.locked) {
+            server.focusToplevel(server.lastToplevelOnWorkspace(server.active_ws));
+        }
     }
     server.arrangeTiling();
     server.syncExtWorkspaces();
@@ -2478,19 +3195,22 @@ fn handleToplevelDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.
     const server = toplevel.server;
     if (server.grab.toplevel == toplevel) server.grab = .{};
     if (server.lock.saved_focus == toplevel) server.lock.saved_focus = null;
+    if (server.focused == toplevel) server.focused = null;
     server.i3Remove(toplevel.workspace, toplevel);
     for (&server.ws_focused) |*wf| {
         if (wf.* == toplevel) wf.* = null;
     }
 
-    if (toplevel.mapped) {
-        for (server.toplevels.items, 0..) |item, i| {
-            if (item == toplevel) {
-                _ = server.toplevels.orderedRemove(i);
-                break;
-            }
+    var removed_from_list = false;
+    for (server.toplevels.items, 0..) |item, i| {
+        if (item == toplevel) {
+            _ = server.toplevels.orderedRemove(i);
+            removed_from_list = true;
+            break;
         }
-        if (server.focused == toplevel) server.focused = null;
+    }
+    if (removed_from_list or toplevel.mapped) {
+        toplevel.mapped = false;
         server.arrangeTiling();
         server.syncExtWorkspaces();
     }
@@ -2569,7 +3289,8 @@ fn handleNewXdgPopup(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c
     const parent = c.wlr_xdg_surface_try_from_wlr_surface(parent_surf) orelse return;
     const parent_tree: *c.wlr_scene_tree = @ptrCast(@alignCast(parent.*.data orelse return));
 
-    xdg_popup.base.*.data = c.wlr_scene_xdg_surface_create(parent_tree, xdg_popup.base);
+    const popup_scene = c.wlr_scene_xdg_surface_create(parent_tree, xdg_popup.base) orelse return;
+    xdg_popup.base.*.data = popup_scene;
 
     const popup = allocator.create(Popup) catch @panic("OOM");
     popup.* = .{
@@ -2659,6 +3380,7 @@ fn handleNewLayerSurface(listener: [*c]c.wl_listener, data: ?*anyopaque) callcon
         .layer_surface = layer_surface,
         .scene_layer = scene_layer,
         .current_layer = layer_surface.pending.layer,
+        .is_rofi = isRofiNamespace(layer_surface.namespace),
     };
 
     layer_surface.data = scene_layer.*.tree;
@@ -2668,7 +3390,8 @@ fn handleNewLayerSurface(listener: [*c]c.wl_listener, data: ?*anyopaque) callcon
     c.wl_signal_add(&layer_surface.surface.*.events.map, &ls.map);
 
     ls.unmap.notify = handleLayerUnmap;
-    c.wl_signal_add(&layer_surface.surface.*.events.unmap, &ls.unmap);
+    // Insert at HEAD so Rofi Alpha-Out snapshots buffers BEFORE wlr_scene disables them on unmap
+    c.wl_list_insert(&layer_surface.surface.*.events.unmap.listener_list, &ls.unmap.link);
 
     ls.commit.notify = handleLayerCommit;
     c.wl_signal_add(&layer_surface.surface.*.events.commit, &ls.commit);
@@ -2693,6 +3416,11 @@ fn handleLayerCommit(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) v
         server.arrangeTiling();
         server.updateLayerFocus();
     }
+
+    if (ls.is_rofi and ls.fade_in_active) {
+        var op = ls.opacity;
+        c.wlr_scene_node_for_each_buffer(&ls.scene_layer.tree.*.node, setBufferOpacityCb, &op);
+    }
 }
 
 fn handleLayerMap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
@@ -2700,11 +3428,30 @@ fn handleLayerMap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void
     ls.mapped = true;
     ls.server.arrangeTiling();
     ls.server.updateLayerFocus();
+
+    if (ls.is_rofi and ls.server.config.fade_duration_ms > 0) {
+        ls.opacity = 0.0;
+        ls.fade_in_active = true;
+        ls.fade_start_ms = nowMs();
+        var op: f32 = 0.0;
+        c.wlr_scene_node_for_each_buffer(&ls.scene_layer.tree.*.node, setBufferOpacityCb, &op);
+        ls.server.scheduleAllOutputs();
+        if (c.getenv("PORTABLEWM_DEBUG") != null) {
+            std.log.info("Rofi Alpha-In started ({d}ms)", .{ls.server.config.fade_duration_ms});
+        }
+    }
 }
 
 fn handleLayerUnmap(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
     const ls: *LayerSurface = @fieldParentPtr("unmap", @as(*c.wl_listener, @ptrCast(listener)));
+    if (ls.is_rofi and ls.mapped) {
+        ls.server.spawnLayerFadeOut(ls);
+    }
     ls.mapped = false;
+    ls.fade_in_active = false;
+    if (ls.server.lock.locked and ls.server.focused_layer == ls.layer_surface) {
+        ls.server.focused_layer = null;
+    }
     ls.server.arrangeTiling();
     ls.server.updateLayerFocus();
 }
@@ -2713,7 +3460,8 @@ fn handleLayerNewPopup(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(
     const ls: *LayerSurface = @fieldParentPtr("new_popup", @as(*c.wl_listener, @ptrCast(listener)));
     const xdg_popup: *c.wlr_xdg_popup = @ptrCast(@alignCast(data.?));
 
-    xdg_popup.base.*.data = c.wlr_scene_xdg_surface_create(ls.scene_layer.tree, xdg_popup.base);
+    const popup_scene = c.wlr_scene_xdg_surface_create(ls.scene_layer.tree, xdg_popup.base) orelse return;
+    xdg_popup.base.*.data = popup_scene;
 
     const popup = allocator.create(Popup) catch @panic("OOM");
     popup.* = .{
@@ -2733,11 +3481,15 @@ fn handleLayerDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) 
     const server = ls.server;
 
     ls.mapped = false;
+    ls.fade_in_active = false;
     for (server.layer_surfaces.items, 0..) |item, i| {
         if (item == ls) {
             _ = server.layer_surfaces.orderedRemove(i);
             break;
         }
+    }
+    if (server.lock.locked and server.focused_layer == ls.layer_surface) {
+        server.focused_layer = null;
     }
 
     c.wl_list_remove(&ls.map.link);
@@ -2789,6 +3541,37 @@ fn handleDecorationDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv
 
 // --- Input handlers ---
 
+fn applyKeyboardKeymap(cfg: *const Config, wlr_kb: *c.wlr_keyboard) void {
+    const xkb_ctx = c.xkb_context_new(c.XKB_CONTEXT_NO_FLAGS) orelse return;
+    defer c.xkb_context_unref(xkb_ctx);
+
+    var rules = c.struct_xkb_rule_names{
+        .rules = null,
+        .model = null,
+        .layout = cfg.kbLayoutZ(),
+        .variant = cfg.kbVariantZ(),
+        .options = cfg.kbOptionsZ(),
+    };
+    const has_rules = rules.layout != null or rules.variant != null or rules.options != null;
+    var keymap = c.xkb_keymap_new_from_names(
+        xkb_ctx,
+        if (has_rules) &rules else null,
+        c.XKB_KEYMAP_COMPILE_NO_FLAGS,
+    );
+    if (keymap == null and has_rules) {
+        std.log.warn("Invalid XKB config (layout='{s}', variant='{s}', options='{s}'); falling back to default keymap", .{
+            cfg.kb_layout_buf[0..cfg.kb_layout_len],
+            cfg.kb_variant_buf[0..cfg.kb_variant_len],
+            cfg.kb_options_buf[0..cfg.kb_options_len],
+        });
+        keymap = c.xkb_keymap_new_from_names(xkb_ctx, null, c.XKB_KEYMAP_COMPILE_NO_FLAGS);
+    }
+    if (keymap) |km| {
+        _ = c.wlr_keyboard_set_keymap(wlr_kb, km);
+        c.xkb_keymap_unref(km);
+    }
+}
+
 fn handleNewInput(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     const server: *Server = @fieldParentPtr("new_input", @as(*c.wl_listener, @ptrCast(listener)));
     const device: *c.wlr_input_device = @ptrCast(@alignCast(data.?));
@@ -2802,11 +3585,7 @@ fn handleNewInput(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) v
                 .wlr_keyboard = wlr_kb,
             };
 
-            const xkb_ctx = c.xkb_context_new(c.XKB_CONTEXT_NO_FLAGS);
-            const keymap = c.xkb_keymap_new_from_names(xkb_ctx, null, c.XKB_KEYMAP_COMPILE_NO_FLAGS);
-            _ = c.wlr_keyboard_set_keymap(wlr_kb, keymap);
-            c.xkb_keymap_unref(keymap);
-            c.xkb_context_unref(xkb_ctx);
+            applyKeyboardKeymap(&server.config, wlr_kb);
             c.wlr_keyboard_set_repeat_info(wlr_kb, 25, 600);
 
             kb.modifiers.notify = handleKeyboardModifiers;
@@ -2819,7 +3598,7 @@ fn handleNewInput(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) v
             c.wl_signal_add(&device.events.destroy, &kb.destroy);
 
             c.wlr_seat_set_keyboard(server.seat, wlr_kb);
-            server.keyboards += 1;
+            server.keyboards.append(allocator, kb) catch @panic("OOM");
         },
         c.WLR_INPUT_DEVICE_POINTER => {
             c.wlr_cursor_attach_input_device(server.cursor, device);
@@ -2829,7 +3608,7 @@ fn handleNewInput(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) v
     }
 
     var caps: u32 = c.WL_SEAT_CAPABILITY_POINTER;
-    if (server.keyboards > 0) {
+    if (server.keyboards.items.len > 0) {
         caps |= c.WL_SEAT_CAPABILITY_KEYBOARD;
     }
     c.wlr_seat_set_capabilities(server.seat, caps);
@@ -2899,74 +3678,92 @@ fn handleLockKey(server: *Server, sym: c.xkb_keysym_t, mods: u32) void {
     }
 }
 
-fn handleKeybinding(server: *Server, sym: c.xkb_keysym_t) bool {
-    switch (sym) {
-        c.XKB_KEY_Return => {
-            spawnUserApp("kitty");
-            return true;
+fn executeBind(server: *Server, bind: *const Keybind) void {
+    switch (bind.action) {
+        .exec => {
+            if (bind.arg_len > 0) {
+                spawnUserCommand(&.{ "/bin/sh", "-c", bind.argZ() });
+            }
         },
-        c.XKB_KEY_d, c.XKB_KEY_D => {
-            spawnUserCommand(&.{ "rofi", "-show", "drun" });
-            return true;
-        },
-        c.XKB_KEY_space => {
-            spawnUserCommand(&.{ "wofi", "--show", "drun" });
-            return true;
-        },
-        c.XKB_KEY_f, c.XKB_KEY_F => {
-            server.toggleFullscreen();
-            return true;
-        },
-        c.XKB_KEY_l, c.XKB_KEY_L => {
-            server.toggleLayout();
-            return true;
-        },
-        c.XKB_KEY_h, c.XKB_KEY_H => {
-            server.i3_next_split = .horizontal;
-            std.log.info("i3 next split: horizontal", .{});
-            return true;
-        },
-        c.XKB_KEY_s, c.XKB_KEY_S => {
-            server.i3_next_split = .vertical;
-            std.log.info("i3 next split: vertical", .{});
-            return true;
-        },
-        c.XKB_KEY_e, c.XKB_KEY_E => {
-            server.i3ToggleSplit();
-            return true;
-        },
-        c.XKB_KEY_q, c.XKB_KEY_Q => {
+        .close => {
             if (server.focused) |t| {
                 c.wlr_xdg_toplevel_send_close(t.xdg_toplevel);
             }
-            return true;
         },
-        c.XKB_KEY_v, c.XKB_KEY_V => {
-            server.toggleFloating();
-            return true;
+        .fullscreen => server.toggleFullscreen(),
+        .floating => server.toggleFloating(),
+        .toggle_layout => server.toggleLayout(),
+        .split_h => {
+            server.i3_next_split = .horizontal;
+            std.log.info("i3 next split: horizontal", .{});
         },
-        c.XKB_KEY_x, c.XKB_KEY_X => {
-            server.enterLockscreen();
-            return true;
+        .split_v => {
+            server.i3_next_split = .vertical;
+            std.log.info("i3 next split: vertical", .{});
         },
-        c.XKB_KEY_j, c.XKB_KEY_J, c.XKB_KEY_Tab => {
-            server.cycleFocus(1);
-            return true;
-        },
-        c.XKB_KEY_k, c.XKB_KEY_K => {
-            server.cycleFocus(-1);
-            return true;
-        },
-        c.XKB_KEY_r, c.XKB_KEY_R => {
-            server.reloadConfig();
-            return true;
-        },
-        c.XKB_KEY_Escape => {
-            c.wl_display_terminate(server.wl_display);
-            return true;
-        },
-        else => return false,
+        .toggle_split => server.i3ToggleSplit(),
+        .focus_next => server.cycleFocus(1),
+        .focus_prev => server.cycleFocus(-1),
+        .focus_left => server.focusDirection(.left),
+        .focus_right => server.focusDirection(.right),
+        .focus_up => server.focusDirection(.up),
+        .focus_down => server.focusDirection(.down),
+        .workspace => server.switchWorkspace(bind.ws_index),
+        .move_to_workspace => server.moveFocusedToWorkspace(bind.ws_index),
+        .next_layout => server.switchKeyboardLayout(),
+        .lock => server.enterLockscreen(),
+        .reload => server.reloadConfig(),
+        .exit => c.wl_display_terminate(server.wl_display),
     }
+}
+
+fn matchKeybind(
+    server: *Server,
+    wlr_kb: *c.wlr_keyboard,
+    keycode: c.xkb_keycode_t,
+    state_syms: [*c]const c.xkb_keysym_t,
+    state_nsyms: c_int,
+    active_mods: u32,
+    only_next_layout: bool,
+) ?*const Keybind {
+    // Collect layout-independent base keysyms (level 0 across all configured XKB groups)
+    // plus active state keysyms (for media/shifted keys) so binds work on any language layout.
+    var cand_buf: [16]c.xkb_keysym_t = undefined;
+    var cand_len: usize = 0;
+
+    if (wlr_kb.keymap) |km| {
+        const num_layouts = c.xkb_keymap_num_layouts(km);
+        var layout_idx: c.xkb_layout_index_t = 0;
+        while (layout_idx < num_layouts) : (layout_idx += 1) {
+            var level_syms: [*c]const c.xkb_keysym_t = undefined;
+            const n = c.xkb_keymap_key_get_syms_by_level(km, keycode, layout_idx, 0, &level_syms);
+            var si: usize = 0;
+            while (si < @as(usize, @intCast(n))) : (si += 1) {
+                if (cand_len < cand_buf.len) {
+                    cand_buf[cand_len] = c.xkb_keysym_to_lower(level_syms[si]);
+                    cand_len += 1;
+                }
+            }
+        }
+    }
+
+    var si: usize = 0;
+    while (si < @as(usize, @intCast(state_nsyms))) : (si += 1) {
+        if (cand_len < cand_buf.len) {
+            cand_buf[cand_len] = c.xkb_keysym_to_lower(state_syms[si]);
+            cand_len += 1;
+        }
+    }
+
+    const binds = server.config.binds[0..server.config.bind_count];
+    for (binds) |*b| {
+        if (only_next_layout and b.action != .next_layout) continue;
+        if (active_mods != b.effectiveMods(server.mod_mask)) continue;
+        for (cand_buf[0..cand_len]) |sym| {
+            if (sym == b.sym) return b;
+        }
+    }
+    return null;
 }
 
 fn handleKeyboardKey(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c) void {
@@ -2978,6 +3775,8 @@ fn handleKeyboardKey(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c
     var syms: [*c]const c.xkb_keysym_t = undefined;
     const nsyms = c.xkb_state_key_get_syms(kb.wlr_keyboard.xkb_state, keycode, &syms);
     const mods = c.wlr_keyboard_get_modifiers(kb.wlr_keyboard);
+    const bind_mod_mask: u32 = c.WLR_MODIFIER_SHIFT | c.WLR_MODIFIER_CTRL | c.WLR_MODIFIER_ALT | c.WLR_MODIFIER_LOGO;
+    const active_mods = mods & bind_mod_mask;
 
     // Always allow Ctrl+Alt+F1..F12 VT switching on real DRM/KMS hardware
     if (event.state == c.WL_KEYBOARD_KEY_STATE_PRESSED) {
@@ -2994,9 +3793,13 @@ fn handleKeyboardKey(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c
         }
     }
 
-    // While locked, never forward any keys to client applications
+    // While locked, never forward any keys to client applications (allow next_layout bind for password entry)
     if (server.lock.locked) {
         if (event.state == c.WL_KEYBOARD_KEY_STATE_PRESSED) {
+            if (matchKeybind(server, kb.wlr_keyboard, keycode, syms, nsyms, active_mods, true)) |b| {
+                executeBind(server, b);
+                return;
+            }
             var i: usize = 0;
             while (i < @as(usize, @intCast(nsyms))) : (i += 1) {
                 handleLockKey(server, syms[i], mods);
@@ -3006,23 +3809,27 @@ fn handleKeyboardKey(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c
     }
 
     var handled = false;
-    if ((mods & server.mod_mask) != 0 and event.state == c.WL_KEYBOARD_KEY_STATE_PRESSED) {
-        // Workspaces 1..9 via evdev keycodes (layout- & Shift-independent)
-        if (event.keycode >= c.KEY_1 and event.keycode <= c.KEY_9) {
-            const ws: usize = @intCast(event.keycode - c.KEY_1);
-            if ((mods & c.WLR_MODIFIER_SHIFT) != 0) {
-                server.moveFocusedToWorkspace(ws);
-            } else {
-                server.switchWorkspace(ws);
-            }
+    if (event.state == c.WL_KEYBOARD_KEY_STATE_PRESSED) {
+        if (matchKeybind(server, kb.wlr_keyboard, keycode, syms, nsyms, active_mods, false)) |b| {
+            executeBind(server, b);
+            kb.suppressKey(event.keycode);
             handled = true;
-        } else {
-            var i: usize = 0;
-            while (i < @as(usize, @intCast(nsyms))) : (i += 1) {
-                if (handleKeybinding(server, syms[i])) {
-                    handled = true;
-                }
+        } else if (event.keycode >= c.KEY_1 and event.keycode <= c.KEY_9) {
+            // Built-in workspace fallback if Mod+1..9 / Mod+Shift+1..9 wasn't overridden in config
+            const ws: usize = @intCast(event.keycode - c.KEY_1);
+            if (active_mods == server.mod_mask) {
+                server.switchWorkspace(ws);
+                kb.suppressKey(event.keycode);
+                handled = true;
+            } else if (active_mods == (server.mod_mask | c.WLR_MODIFIER_SHIFT)) {
+                server.moveFocusedToWorkspace(ws);
+                kb.suppressKey(event.keycode);
+                handled = true;
             }
+        }
+    } else if (event.state == c.WL_KEYBOARD_KEY_STATE_RELEASED) {
+        if (kb.consumeSuppressedRelease(event.keycode)) {
+            handled = true;
         }
     }
 
@@ -3034,7 +3841,12 @@ fn handleKeyboardKey(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.c
 
 fn handleKeyboardDestroy(listener: [*c]c.wl_listener, _: ?*anyopaque) callconv(.c) void {
     const kb: *Keyboard = @fieldParentPtr("destroy", @as(*c.wl_listener, @ptrCast(listener)));
-    if (kb.server.keyboards > 0) kb.server.keyboards -= 1;
+    for (kb.server.keyboards.items, 0..) |item, i| {
+        if (item == kb) {
+            _ = kb.server.keyboards.swapRemove(i);
+            break;
+        }
+    }
     c.wl_list_remove(&kb.modifiers.link);
     c.wl_list_remove(&kb.key.link);
     c.wl_list_remove(&kb.destroy.link);
@@ -3110,37 +3922,39 @@ fn handleCursorButton(listener: [*c]c.wl_listener, data: ?*anyopaque) callconv(.
         var sx: f64 = 0;
         var sy: f64 = 0;
         if (server.toplevelAt(server.cursor.x, server.cursor.y, &surface, &sx, &sy)) |t| {
-            server.focusToplevel(t);
+            if (t.workspace == server.active_ws) {
+                server.focusToplevel(t);
 
-            // Mod + Left Drag moves a floating window; Mod + Right Drag resizes it
-            if (t.floating) {
-                if (c.wlr_seat_get_keyboard(server.seat)) |kb| {
-                    const mods = c.wlr_keyboard_get_modifiers(kb);
-                    if ((mods & server.mod_mask) != 0) {
-                        if (event.button == c.BTN_LEFT) {
-                            server.grab = .{
-                                .mode = .move,
-                                .toplevel = t,
-                                .start_cursor_x = server.cursor.x,
-                                .start_cursor_y = server.cursor.y,
-                                .start_x = t.float_x,
-                                .start_y = t.float_y,
-                                .start_w = t.float_w,
-                                .start_h = t.float_h,
-                            };
-                            return;
-                        } else if (event.button == c.BTN_RIGHT) {
-                            server.grab = .{
-                                .mode = .resize,
-                                .toplevel = t,
-                                .start_cursor_x = server.cursor.x,
-                                .start_cursor_y = server.cursor.y,
-                                .start_x = t.float_x,
-                                .start_y = t.float_y,
-                                .start_w = t.float_w,
-                                .start_h = t.float_h,
-                            };
-                            return;
+                // Mod + Left Drag moves a floating window; Mod + Right Drag resizes it
+                if (t.floating) {
+                    if (c.wlr_seat_get_keyboard(server.seat)) |kb| {
+                        const mods = c.wlr_keyboard_get_modifiers(kb);
+                        if ((mods & server.mod_mask) != 0) {
+                            if (event.button == c.BTN_LEFT) {
+                                server.grab = .{
+                                    .mode = .move,
+                                    .toplevel = t,
+                                    .start_cursor_x = server.cursor.x,
+                                    .start_cursor_y = server.cursor.y,
+                                    .start_x = t.float_x,
+                                    .start_y = t.float_y,
+                                    .start_w = t.float_w,
+                                    .start_h = t.float_h,
+                                };
+                                return;
+                            } else if (event.button == c.BTN_RIGHT) {
+                                server.grab = .{
+                                    .mode = .resize,
+                                    .toplevel = t,
+                                    .start_cursor_x = server.cursor.x,
+                                    .start_cursor_y = server.cursor.y,
+                                    .start_x = t.float_x,
+                                    .start_y = t.float_y,
+                                    .start_w = t.float_w,
+                                    .start_h = t.float_h,
+                                };
+                                return;
+                            }
                         }
                     }
                 }
@@ -3209,7 +4023,18 @@ fn handleRequestSetPrimarySelection(listener: [*c]c.wl_listener, data: ?*anyopaq
     c.wlr_seat_set_primary_selection(server.seat, event.source, event.serial);
 }
 
+fn handleTermSignal(_: c_int, data: ?*anyopaque) callconv(.c) c_int {
+    const wl_display: *c.wl_display = @ptrCast(@alignCast(data.?));
+    c.wl_display_terminate(wl_display);
+    return 0;
+}
+
 pub fn main() !void {
+    defer if (build_options.leak_check) {
+        const status = debug_gpa.deinit();
+        std.log.info("DebugAllocator leak check: {s}", .{@tagName(status)});
+    };
+
     const log_level: c.enum_wlr_log_importance = if (c.getenv("PORTABLEWM_DEBUG") != null)
         c.WLR_DEBUG
     else
@@ -3240,7 +4065,15 @@ pub fn main() !void {
     const renderer = c.fx_renderer_create(backend) orelse
         c.wlr_renderer_autocreate(backend) orelse
         return error.RendererCreateFailed;
-    _ = c.wlr_renderer_init_wl_display(renderer, wl_display);
+    _ = c.wlr_renderer_init_wl_shm(renderer, wl_display);
+
+    var linux_dmabuf: ?*c.wlr_linux_dmabuf_v1 = null;
+    if (c.wlr_renderer_get_texture_formats(renderer, c.WLR_BUFFER_CAP_DMABUF) != null) {
+        linux_dmabuf = c.wlr_linux_dmabuf_v1_create_with_renderer(wl_display, 4, renderer);
+        if (c.wlr_renderer_get_drm_fd(renderer) >= 0) {
+            _ = c.wlr_drm_create(wl_display, renderer);
+        }
+    }
 
     const wlr_alloc = c.wlr_allocator_autocreate(backend, renderer) orelse return error.AllocatorCreateFailed;
 
@@ -3248,14 +4081,34 @@ pub fn main() !void {
     _ = c.wlr_subcompositor_create(wl_display);
     _ = c.wlr_data_device_manager_create(wl_display);
     _ = c.wlr_primary_selection_v1_device_manager_create(wl_display);
+    _ = c.wlr_data_control_manager_v1_create(wl_display);
+    _ = c.wlr_ext_data_control_manager_v1_create(wl_display, 1);
+    _ = c.wlr_screencopy_manager_v1_create(wl_display);
+    _ = c.wlr_export_dmabuf_manager_v1_create(wl_display);
     _ = c.wlr_viewporter_create(wl_display);
     _ = c.wlr_fractional_scale_manager_v1_create(wl_display, 1);
     _ = c.wlr_single_pixel_buffer_manager_v1_create(wl_display);
+    _ = c.wlr_alpha_modifier_v1_create(wl_display);
     _ = c.wlr_presentation_create(wl_display, backend, 2);
+
+    const drm_fd = c.wlr_renderer_get_drm_fd(renderer);
+    if (renderer.*.features.timeline and backend.*.features.timeline and drm_fd >= 0) {
+        _ = c.wlr_linux_drm_syncobj_manager_v1_create(wl_display, 1, drm_fd);
+        std.log.info("Explicit sync (linux-drm-syncobj-v1) enabled (drm_fd={d})", .{drm_fd});
+    } else {
+        std.log.info("Explicit sync unavailable on this backend (renderer_timeline={}, backend_timeline={}, drm_fd={d})", .{
+            renderer.*.features.timeline,
+            backend.*.features.timeline,
+            drm_fd,
+        });
+    }
 
     const output_layout = c.wlr_output_layout_create(wl_display) orelse return error.OutputLayoutCreateFailed;
     _ = c.wlr_xdg_output_manager_v1_create(wl_display, output_layout);
     const scene = c.wlr_scene_create() orelse return error.SceneCreateFailed;
+    if (linux_dmabuf) |dmabuf| {
+        c.wlr_scene_set_linux_dmabuf_v1(scene, dmabuf);
+    }
     const scene_layout = c.wlr_scene_attach_output_layout(scene, output_layout) orelse return error.SceneLayoutCreateFailed;
 
     const bg_rect = c.wlr_scene_rect_create(&scene.*.tree, 1280, 720, &config.background_color) orelse return error.SceneRectFailed;
@@ -3374,12 +4227,17 @@ pub fn main() !void {
     defer server.outputs.deinit(allocator);
     defer server.toplevels.deinit(allocator);
     defer server.layer_surfaces.deinit(allocator);
+    defer server.keyboards.deinit(allocator);
     defer {
         for (server.i3_roots) |root| Server.i3FreeTree(root);
     }
     defer {
         for (server.ghosts.items) |g| g.deinit();
         server.ghosts.deinit(allocator);
+    }
+    defer {
+        for (server.layer_fades.items) |lf| lf.deinit();
+        server.layer_fades.deinit(allocator);
     }
 
     server.applyWallpaper();
@@ -3480,7 +4338,14 @@ pub fn main() !void {
         }
     }
 
+    const event_loop = c.wl_display_get_event_loop(wl_display);
+    const sigint_src = c.wl_event_loop_add_signal(event_loop, c.SIGINT, handleTermSignal, wl_display);
+    const sigterm_src = c.wl_event_loop_add_signal(event_loop, c.SIGTERM, handleTermSignal, wl_display);
+
     c.wl_display_run(wl_display);
+
+    if (sigint_src) |s| _ = c.wl_event_source_remove(s);
+    if (sigterm_src) |s| _ = c.wl_event_source_remove(s);
 
     c.wl_list_remove(&server.new_output.link);
     c.wl_list_remove(&server.new_input.link);
@@ -3503,6 +4368,8 @@ pub fn main() !void {
     c.wl_display_destroy_clients(wl_display);
     for (server.ghosts.items) |g| g.deinit();
     server.ghosts.clearRetainingCapacity();
+    for (server.layer_fades.items) |lf| lf.deinit();
+    server.layer_fades.clearRetainingCapacity();
     c.wlr_scene_node_destroy(&scene.*.tree.node);
     c.wlr_xcursor_manager_destroy(cursor_mgr);
     c.wlr_cursor_destroy(cursor);
