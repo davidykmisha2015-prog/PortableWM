@@ -27,6 +27,16 @@ if [[ "$ROOT" != "$INSTALL_ROOT" ]]; then
     if [[ ! -f "$ROOT/assets/wallpaper.png" && -f "$INSTALL_ROOT/assets/wallpaper.png" ]]; then
         cp "$INSTALL_ROOT/assets/wallpaper.png" "$ROOT/assets/wallpaper.png"
     fi
+    if [[ -d "$INSTALL_ROOT/config/shaders" ]]; then
+        mkdir -p "$ROOT/config/shaders"
+        for sh in "$INSTALL_ROOT"/config/shaders/*.glsl; do
+            [[ -f "$sh" ]] || continue
+            local_sh="$ROOT/config/shaders/$(basename -- "$sh")"
+            if [[ ! -f "$local_sh" ]]; then
+                cp "$sh" "$local_sh"
+            fi
+        done
+    fi
 fi
 
 # Save original host XDG paths so user apps (e.g. kitty) keep their real profiles

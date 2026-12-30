@@ -7,7 +7,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-int pwm_dmabuf_wait_read(int dmabuf_fd, int timeout_ms) {
+int pwm_dmabuf_export_read_sync_file(int dmabuf_fd) {
     if (dmabuf_fd < 0) return -1;
 
     struct dma_buf_export_sync_file exp = {
@@ -24,13 +24,12 @@ int pwm_dmabuf_wait_read(int dmabuf_fd, int timeout_ms) {
         return -1;
     }
 
+    // Fast non-blocking check: if already signaled, skip GPU timeline import completely
     struct pollfd pfd = {
         .fd = exp.fd,
         .events = POLLIN,
         .revents = 0,
     };
-
-    // Fast non-blocking check first to distinguish already-signaled vs active wait
     do {
         ret = poll(&pfd, 1, 0);
     } while (ret < 0 && errno == EINTR);
@@ -40,12 +39,24 @@ int pwm_dmabuf_wait_read(int dmabuf_fd, int timeout_ms) {
         return 0;
     }
 
-    // Fence is still active on GPU (e.g. Vulkan still rendering): wait up to timeout_ms
+    return exp.fd;
+}
+
+int pwm_dmabuf_wait_read(int dmabuf_fd, int timeout_ms) {
+    int fd = pwm_dmabuf_export_read_sync_file(dmabuf_fd);
+    if (fd <= 0) return fd;
+
+    struct pollfd pfd = {
+        .fd = fd,
+        .events = POLLIN,
+        .revents = 0,
+    };
+    int ret;
     do {
         ret = poll(&pfd, 1, timeout_ms);
     } while (ret < 0 && errno == EINTR);
 
-    close(exp.fd);
+    close(fd);
     return (ret > 0) ? 1 : -1;
 }
 

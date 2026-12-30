@@ -1,6 +1,6 @@
 # PortableWM
 
-**PortableWM** is an experimental, self-contained Wayland tiling compositor written in **Zig** on top of **wlroots 0.20** and **scenefx 0.5**.
+**PortableWM** is an experimental, self-contained Wayland compositor written in **Zig** on top of **wlroots 0.20** and **scenefx 0.5**, featuring three live-switchable per-workspace window modes (**Tiling**, **Floating**, and **Infinite 2D Canvas** with custom GLSL shaders) and full **XWayland + FPS gaming** support.
 
 ---
 
@@ -11,38 +11,37 @@ Most Linux window managers scatter configs, themes, wallpapers, scripts, and hel
 PortableWM is built around three simple ideas:
 
 1. **Everything in one portable folder**  
-   The binary (`bin/`), configuration (`config/`), wallpapers & assets (`assets/`), and runtime state/logs (`state/`) all live inside a single self-locating directory. You can move or rename the folder anywhere and run `./run.sh` without editing hardcoded paths.
+   The binary (`bin/`), configuration & GLSL shaders (`config/`), wallpapers & assets (`assets/`), and runtime state/logs (`state/`) all live inside a single self-locating directory. You can move or rename the folder anywhere and run `./run.sh` without editing hardcoded paths.
 2. **Strict XDG isolation without breaking your apps**  
-   `run.sh` redirects `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, and `XDG_CACHE_HOME` into PortableWM's own subdirectories for the compositor itself. Whenever PortableWM launches a user application (`kitty`, browser, editor, etc.), it restores the host user's original `XDG_*` paths so your personal profiles remain untouched.
+   `run.sh` redirects `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, and `XDG_CACHE_HOME` into PortableWM's own subdirectories for the compositor itself. Whenever PortableWM launches a user application (`kitty`, browser, editor, Steam, etc.), it restores the host user's original `XDG_*` paths so your personal profiles remain untouched.
 3. **Batteries-included base (FreeBSD-style)**  
-   Core desktop essentials — a native PNG/JPEG/WebP wallpaper engine, a PAM lockscreen, smooth animations, GPU rounded corners, and `dwindle`/`i3` tiling — are built directly into the compositor instead of relying on external background daemons like `hyprpaper` or `swaylock`.
+   Core desktop essentials — a native PNG/JPEG/WebP wallpaper engine, a PAM lockscreen, smooth animations, GPU rounded corners, custom Canvas GLSL shaders, and `tiling`/`floating`/`canvas` modes — are built directly into the compositor instead of relying on external background daemons like `hyprpaper` or `swaylock`.
 
 ---
 
 ## Features
 
-- **Tiling & Window Management:**
-  - `dwindle` (default) — cursor-aware aspect-ratio BSP spiral tiling
-  - `i3` — cursor-aware binary split tree with manual horizontal/vertical splits (`Mod+H`, `Mod+S`) and split flipping (`Mod+E`)
-  - Focus-follows-mouse + directional focus (`Mod+Left/Right/Up/Down`) with cursor warp
-  - 9 independent workspaces (`Mod+1..9` to switch, `Mod+Shift+1..9` to move windows)
-  - Live layout switching (`Mod+L`), floating windows (`Mod+V`, `Mod+LMB` drag, `Mod+RMB` resize), and fullscreen (`Mod+F`)
-- **Input & Configuration:**
-  - Configurable XKB keyboard layouts (`kb_layout`, `kb_variant`, `kb_options`, `next_layout`) with live hot-reload (`Mod+R`)
-  - Fully customizable, layout-independent keybindings (`bind = MODS+KEY, ACTION [, ARG]`)
-- **Visuals & Animations (`scenefx 0.5`):**
-  - GPU anti-aliased rounded window corners and hollow rounded borders (transparent terminals stay clean)
-  - Cubic Bézier zoom-in, zoom-out, tile glide, fade animations, and Rofi Alpha-In / Alpha-Out layer fades
-- **Built-in Essentials:**
-  - In-process wallpaper renderer (PNG, JPEG, WebP via `libpng`, `libjpeg`, `libwebp`) with GPU aspect-fill (`cover`) scaling
-  - Built-in **PAM lockscreen** (`Mod+X`) with full input isolation
-- **Wayland Ecosystem & Rendering:**
-  - Explicit Sync (`wp-linux-drm-syncobj-v1`) + implicit DMA-BUF sync bridge for flicker-free NVIDIA & Vulkan browser rendering
-  - Screenshots & clipboard protocols: `wlr-screencopy-v1`, `wlr-export-dmabuf-v1`, `wlr-data-control-v1`, `ext-data-control-v1` (`grim`, `slurp`, `wl-copy`, `cliphist`)
-  - `wlr-layer-shell-v1`, `ext-workspace-v1`, and `wlr-foreign-toplevel-management-v1` (exclusive zones, clickable workspaces, and open-window taskbar for **Waybar**, **Rofi**, **Wofi**, **Dunst**)
-  - `xdg-shell` v6, `xdg-decoration-v1` (SSD), `xdg-activation-v1`, `xdg-output-v1`, `wp-cursor-shape-v1`, `wp-viewporter`, `wp-fractional-scale-v1`, `wp-alpha-modifier-v1`, `primary-selection-v1`
-  - Auto-selects maximum monitor refresh rate (`refresh_rate = max`) + optional VRR (`adaptive_sync`) on bare metal
-  - Live config hot-reload (`Mod+R`) and bare-metal VT switching (`Ctrl+Alt+F1..F12`)
+- **Three Per-Workspace Window Modes (`Mod+M` to cycle live):**
+  - **Tiling** (default): cursor-aware `dwindle` BSP spiral tiling and `i3` manual split tree (`Mod+L` toggle, `Mod+H` / `Mod+S` / `Mod+E` splits)
+  - **Floating**: free cascading windows with `Mod+LMB` drag and `Mod+RMB` resize
+  - **Infinite 2D Canvas**:
+    - Smooth camera panning (`Mod+Middle Drag`, `Mod+Left Drag` on background, `Mod+Scroll`, `Mod+Shift+Scroll`), focus auto-centering (`Mod+Arrows`, `Mod+Tab`, `Mod+C`)
+    - Smooth zero-drift **Canvas Zoom (`0.20x`–`1.50x`)** toward cursor (`Mod+Ctrl+Scroll`, `Mod+-` / `Mod+=` / `Mod+0`) and **Fit-All Overview (`Mod+Z`)**
+    - **GPU supersampled + CAS-sharpened window proxy** for crisp downscaled text and glitch-free GTK3/GTK4 CSD & multi-subsurface rendering/clicking while zoomed
+    - **Custom Canvas GLSL fragment shaders** (`config/shaders/*.glsl`) with live hot-reload (`Mod+R`), live toggle (`Mod+G`), automatic VFR idle detection, and 3 built-in presets (`canvas_grid.glsl`, `canvas_aurora.glsl`, `canvas_synthwave.glsl`)
+- **XWayland & Gaming Support:**
+  - Lazy on-demand **XWayland** (`xwayland = on`) with managed windows, override-redirect popups/menus (Steam, Proton, Wine, legacy X11), and auto-floating dialogs
+  - **FPS mouse capture** (`wp-relative-pointer-v1` + `wp-pointer-constraints-v1` `LOCKED` & `CONFINED`) for 360° raw camera look in TF2 and 3D games
+  - Zero-copy **Direct Scanout**, on-demand **VRR** (`adaptive_sync = fullscreen`), and async page-flips (`wp-tearing-control-v1`, `allow_tearing = fullscreen`)
+- **Hardware Acceleration & Rendering (`scenefx 0.5`):**
+  - Nanosecond VBlank `FrameClock` (`wlr_output.events.present`), VFR (`vfr = on`), optional manual frame pacing (`max_render_time`), 1 MiB client socket buffers
+  - Explicit Sync (`wp-linux-drm-syncobj-v1`) + GPU-side implicit DMA-BUF sync bridge (`drm_syncobj` timeline import) for flicker-free NVIDIA & Vulkan browser rendering
+  - GPU anti-aliased rounded window corners, hollow rounded borders, spring animations, solid close swoop, and Rofi Alpha-In / Alpha-Out layer fades
+- **Input, Shell & Built-in Essentials:**
+  - 9 independent workspaces (`Mod+1..9`, `Mod+Shift+1..9`), fullscreen (`Mod+F`), live config hot-reload (`Mod+R`)
+  - Configurable XKB keyboard layouts (`kb_layout`, `kb_variant`, `kb_options`, `next_layout`) and layout-independent custom keybindings
+  - Built-in wallpaper renderer (PNG, JPEG, WebP) and **PAM lockscreen** (`Mod+X`)
+  - Full Wayland shell integration: `wlr-layer-shell-v1`, `ext-workspace-v1`, `wlr-foreign-toplevel-management-v1` (Waybar, Rofi, Wofi, Dunst), screenshots & clipboard (`grim`, `slurp`, `wl-copy`, `cliphist`), `xdg-shell` v6, `xdg-decoration-v1`, `xdg-activation-v1`, `wp-cursor-shape-v1`, `wp-viewporter`, `wp-fractional-scale-v1`, `wp-alpha-modifier-v1`, `wp-color-representation-v1`, `wp-fixes`
 
 ---
 
@@ -70,7 +69,7 @@ sudo pacman -S --needed kitty rofi wofi waybar dunst grim slurp wl-clipboard
 - **Nested inside Hyprland / Sway / GNOME:** `PORTABLEWM_MOD=alt portablewm`
 - **From a TTY:** `portablewm`
 
-When installed system-wide (`/opt/portablewm`), PortableWM automatically creates an isolated single-folder home at `~/PortableWM/` (`config/`, `assets/`, `state/` — overrideable via `PORTABLEWM_HOME`), keeping your `~/.config` and `~/.local` untouched.
+When installed system-wide (`/opt/portablewm`), PortableWM automatically creates an isolated single-folder home at `~/PortableWM/` (`config/`, `config/shaders/`, `assets/`, `state/` — overrideable via `PORTABLEWM_HOME`), keeping your `~/.config` and `~/.local` untouched.
 
 To uninstall later:
 ```bash
@@ -81,7 +80,7 @@ sudo pacman -Rns portablewm
 
 ### Method 2: Manual Build (100% Portable Single-Folder Mode)
 
-Use this mode if you want everything — binary, config, assets, and logs — inside one movable folder (e.g. `~/PortableWM` or a USB drive) with zero system files.
+Use this mode if you want everything — binary, config, shaders, assets, and logs — inside one movable folder (e.g. `~/PortableWM` or a USB drive) with zero system files.
 
 #### 1. Install Dependencies
 
@@ -92,6 +91,7 @@ sudo pacman -S --needed \
   scenefx \
   wayland \
   wayland-protocols \
+  xorg-xwayland \
   libxkbcommon \
   pixman \
   libpng \
@@ -153,11 +153,12 @@ tr '\0' '\n' < /proc/$(pgrep -n portablewm)/environ | grep -E '^XDG_(CONFIG|DATA
 PortableWM/
 ├── assets/               # Bundled assets (default gradient wallpaper.png, optional icons/)
 ├── bin/                  # Compiled portablewm binary (manual build)
-├── config/               # Isolated XDG_CONFIG_HOME (portablewm.conf)
+├── config/               # Isolated XDG_CONFIG_HOME (portablewm.conf + shaders/*.glsl)
+│   └── shaders/          # Built-in Canvas GLSL shaders (grid, aurora, synthwave)
 ├── packaging/
 │   └── arch/
 │       └── PKGBUILD      # Official Arch Linux package build script
-├── src/                  # Zig compositor + C helpers (wallpaper decoder, PAM lock, DMA-BUF sync)
+├── src/                  # Zig compositor + C helpers (wallpaper, PAM lock, DMA-BUF sync, Canvas GLSL)
 ├── state/                # Isolated XDG_STATE_HOME, cache, and session log
 ├── build.zig             # Zig 0.17 build configuration
 ├── run.sh                # Launcher (auto-detects portable folder vs /opt/portablewm install)
@@ -173,79 +174,48 @@ Default `Mod` is **`Super`** (or **`Alt`** when started with `PORTABLEWM_MOD=alt
 | Shortcut | Action |
 | :--- | :--- |
 | `Mod + Enter` | Open terminal (`kitty`) |
-| `Mod + D` | Open launcher (`rofi -show drun`) |
-| `Mod + Space` | Open launcher (`wofi --show drun`) |
+| `Mod + D` / `Mod + Space` | Open launcher (`rofi` / `wofi`) |
 | `Mod + Q` | Close focused window |
+| `Mod + M` | Cycle workspace mode (`tiling` → `floating` → `canvas`) |
+| `Mod + C` | (`canvas`) Center camera on active window |
+| `Mod + Z` | (`canvas`) Toggle fit-all Canvas Overview |
+| `Mod + Ctrl + Scroll` / `Mod + -` / `Mod + =` / `Mod + 0` | (`canvas`) Zoom toward cursor / step out / step in / reset `1.0x` |
+| `Mod + Middle Drag` / `Mod + Left Drag` (on bg) / `Mod + Scroll` | (`canvas`) Pan infinite 2D canvas (`Mod+Shift+Scroll` horizontal) |
+| `Mod + G` | (`canvas`) Toggle custom GLSL shader on/off |
 | `Mod + J` / `Mod + K` / `Mod + Tab` | Cycle window focus |
 | `Mod + Left / Right / Up / Down` | Focus nearest window in direction |
-| `Mod + 1..9` | Switch to workspace 1–9 |
-| `Mod + Shift + 1..9` | Move focused window to workspace 1–9 |
-| `Mod + V` | Toggle floating mode |
-| `Mod + Left Drag` | Move floating window |
-| `Mod + Right Drag` | Resize floating window |
+| `Mod + 1..9` / `Mod + Shift + 1..9` | Switch workspace / move window to workspace 1–9 |
+| `Mod + V` | Toggle floating window (or return workspace to tiling) |
+| `Mod + Left Drag` / `Mod + Right Drag` | Move / resize floating or canvas window |
 | `Mod + F` | Toggle fullscreen |
-| `Mod + L` | Switch layout (`dwindle` ↔ `i3`) |
-| `Mod + H` / `Mod + S` | (`i3`) Set next split horizontal / vertical |
-| `Mod + E` | (`i3`) Flip split direction of active container |
+| `Mod + L` | Switch tiling layout (`dwindle` ↔ `i3`) |
+| `Mod + H` / `Mod + S` / `Mod + E` | (`i3`) Horizontal split / vertical split / flip split |
 | `Mod + Shift + S` | Area screenshot to clipboard (`grim` + `slurp` + `wl-copy`) |
-| `Mod + R` | Hot-reload `config/portablewm.conf` |
+| `Mod + R` | Hot-reload `config/portablewm.conf` & Canvas GLSL shader |
 | `Mod + X` | Lock screen (unlock with your Linux password via PAM) |
 | `Mod + Escape` | Exit PortableWM |
 | `Ctrl + Alt + F1..F12` | Switch TTY (bare metal) |
 
 ---
 
-## Configuration (`config/portablewm.conf`)
+## Canvas GLSL Shaders (`config/shaders/`)
 
-Edit `config/portablewm.conf` and press **`Mod+R`** to apply changes live without restarting:
+In **Canvas** mode, PortableWM renders your chosen GLSL ES fragment shader behind the windows (pausing automatically at `0%` GPU in `tiling`/`floating`/fullscreen). Edit any `.glsl` file and press **`Mod+R`** to hot-reload live.
 
-```ini
-# Tiling layout: dwindle (default) or i3 (switch live with Mod+L)
-layout = dwindle
-
-gap = 12
-border_width = 2
-corner_radius = 12
-border_color_active = #9ca3af
-border_color_inactive = #3f4451
-
-# Built-in wallpaper (PNG/JPG/WebP; relative paths resolve from PortableWM root)
-wallpaper = assets/wallpaper.png
-background_color = #1c1f26
-
-# Animations (durations in ms; 0 to disable)
-fade_duration_ms = 180
-zoom_animation = on
-zoom_duration_ms = 340
-zoom_ratio = 0.72
-
-# Monitor refresh rate on bare metal: "max" or target Hz (e.g. 165, 120, 60)
-refresh_rate = max
-adaptive_sync = off
-
-# Keyboard layouts (XKB) — reload live with Mod+R
-kb_layout = us
-# kb_layout = us,ua
-# kb_options = grp:alt_shift_toggle
-# kb_variant =
-
-# Keybindings: bind = MODS+KEY, ACTION [, ARG]
-bind = Mod+Return, exec, kitty
-bind = Mod+D, exec, rofi -show drun
-bind = Mod+Shift+S, exec, grim -g "$(slurp)" - | wl-copy
-# bind = Mod+Shift+Space, next_layout
-
-# Autostart programs on startup (supports "exec = ..." or "exec-once = ...")
-exec = kitty
-# exec = waybar
-# exec = dunst
-# exec = wl-paste --watch cliphist store
-```
+Available uniforms:
+- `varying vec2 v_uv;` — `0..1` screen UV (`(0,0)` top-left)
+- `uniform vec2 u_resolution;` — viewport size in pixels
+- `uniform vec2 u_camera;` — world top-left coordinate `(cam_x, cam_y)`
+- `uniform float u_zoom;` — current canvas zoom (`0.20..1.50`)
+- `uniform float u_time;` — elapsed seconds (shaders without `u_time` skip idle frames automatically)
+- `uniform vec2 u_mouse;` — cursor position in screen pixels
+- `uniform vec4 u_bg_color;` / `uniform vec4 u_accent_color;` — theme colors from `portablewm.conf`
+- `uniform sampler2D u_wallpaper;` / `uniform vec2 u_wallpaper_size;` / `uniform float u_has_wallpaper;`
 
 ---
 
 ## Roadmap
 
-- Optional `wlr_xwayland` support for legacy X11 applications (e.g. Steam)
-- Multi-monitor workspace management and per-output configuration
-- Optional self-contained `lib/` bundling for cross-distro USB portability
+- Multi-monitor independent workspaces and per-output configuration
+- Window rules (auto-float, workspace assignment, opacity, tearing per `app_id` / `class`)
+- Built-in IPC socket for external scripts and status bar integrations

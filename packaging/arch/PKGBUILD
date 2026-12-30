@@ -1,8 +1,8 @@
 # Maintainer: PortableWM Contributors
 pkgname=portablewm
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
-pkgdesc="Experimental portable Wayland tiling compositor (Zig + wlroots + scenefx)"
+pkgdesc="Experimental portable Wayland compositor with Tiling, Floating & Infinite Canvas modes (Zig + wlroots + scenefx)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/davidykmisha2015-prog/PortableWM"
 license=('MIT')
@@ -17,6 +17,7 @@ depends=(
     'scenefx'
     'wayland'
     'wlroots0.20'
+    'xorg-xwayland'
 )
 makedepends=(
     'pkgconf'
@@ -59,6 +60,8 @@ package() {
     install -Dm755 "$srcdir/build-tree/zig-out/bin/portablewm" "$pkgdir/opt/portablewm/bin/portablewm"
     install -Dm755 "$repo_root/run.sh" "$pkgdir/opt/portablewm/run.sh"
     install -Dm644 "$repo_root/config/portablewm.conf" "$pkgdir/opt/portablewm/config/portablewm.conf"
+    install -dm755 "$pkgdir/opt/portablewm/config/shaders"
+    install -Dm644 "$repo_root/config/shaders/"*.glsl "$pkgdir/opt/portablewm/config/shaders/"
     install -Dm644 "$repo_root/assets/wallpaper.png" "$pkgdir/opt/portablewm/assets/wallpaper.png"
 
     # CLI launcher in PATH

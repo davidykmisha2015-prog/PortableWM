@@ -30,10 +30,26 @@ pub fn build(b: *std.Build) void {
     });
     const ext_ws_h = ext_ws_scanner.addOutputFileArg("ext-workspace-v1-enum.h");
 
+    const tearing_scanner = b.addSystemCommand(&.{
+        "wayland-scanner",
+        "enum-header",
+        "/usr/share/wayland-protocols/staging/tearing-control/tearing-control-v1.xml",
+    });
+    const tearing_h = tearing_scanner.addOutputFileArg("tearing-control-v1-enum.h");
+
+    const ptr_constraints_scanner = b.addSystemCommand(&.{
+        "wayland-scanner",
+        "enum-header",
+        "/usr/share/wayland-protocols/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml",
+    });
+    const ptr_constraints_h = ptr_constraints_scanner.addOutputFileArg("pointer-constraints-unstable-v1-enum.h");
+
     const proto_headers = b.addWriteFiles();
     _ = proto_headers.addCopyFile(xdg_shell_h, "xdg-shell-protocol.h");
     _ = proto_headers.addCopyFile(cursor_shape_h, "wayland-protocols/cursor-shape-v1-enum.h");
     _ = proto_headers.addCopyFile(ext_ws_h, "wayland-protocols/ext-workspace-v1-enum.h");
+    _ = proto_headers.addCopyFile(tearing_h, "wayland-protocols/tearing-control-v1-enum.h");
+    _ = proto_headers.addCopyFile(ptr_constraints_h, "wayland-protocols/pointer-constraints-unstable-v1-enum.h");
 
     // Translate C headers into a Zig module (replaces @cImport in Zig 0.17)
     const c_headers = b.addTranslateC(.{
@@ -72,6 +88,19 @@ pub fn build(b: *std.Build) void {
         .file = b.path("src/dmabuf_sync.c"),
         .flags = &.{"-O2"},
     });
+    root_mod.addCSourceFile(.{
+        .file = b.path("src/canvas_shader.c"),
+        .flags = &.{
+            "-O2",
+            "-DWLR_USE_UNSTABLE",
+            "-I/usr/include/scenefx-0.5",
+            "-I/usr/include/wlroots-0.20",
+            "-I/usr/include/pixman-1",
+            "-I/usr/include/libdrm",
+        },
+    });
+    root_mod.linkSystemLibrary("GLESv2", .{});
+    root_mod.linkSystemLibrary("xcb", .{});
     root_mod.linkSystemLibrary("scenefx-0.5", .{});
     root_mod.linkSystemLibrary("wlroots-0.20", .{});
     root_mod.linkSystemLibrary("wayland-server", .{});
